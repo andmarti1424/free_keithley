@@ -10,19 +10,7 @@
 #sudo reboot
 
 """
-TODO
-
-#1. click and move over plot to change start or end value
-fig.canvas.mpl_connect('button_press_event', button_press_callback)
-fig.canvas.mpl_connect('button_release_event', button_release_callback)
-fig.canvas.mpl_connect('motion_notify_event', motion_notify_callback)
-
-#2. add check to enable/disable LCD
-
-#3. in change state, add same validations, just as
-# check here that internal WG freq is valid
-# check qty of harm is numeric
-# check ohms is numeric and 4, 8 or 16 ohms
+NOTES
 
 #max FFT freq: 20460Hz
 
@@ -33,17 +21,33 @@ my RS232 times are:
 """
 
 # Some settings
+PORT_LINUX = '/dev/ttyUSB0'
+PORT_WINDOWS = 'COM3' # see the number in the Device Manager, Ports (COM & LPT)
 SIM = 1 # do not interact with equipment, just sim data
 DEBUG = 0 # print debug data on terminal
 DISPLAY = 0 # display on or off
-UPDATE_INTERVAL= 1 # only used on sim.
+UPDATE_INTERVAL= 0.1 # in seconds, time between simulated measurements. Only used on sim.
+POLL_TIME = 50 # in ms. How often the window looks for new results
+# max time without receiving anything from the meter, in seconds
+TIMEOUT_CONNECT = 5
+TIMEOUT = 15
+TIMEOUT_BINS = 30 # the meter can take some seconds before it starts sending the FFT
 
 DEFAULT_QTY_HARM = 8 # default number of harmonics to plot in graph
 DEFAULT_SIGGEN_FREQ = 1000 # in Hz
-DEFAULT_SIGGEN_AMP = 1 # in Vrms
+DEFAULT_SIGGEN_AMP = 0.1 # in Vrms
+MAX_SIGGEN_AMP = 2 # in Vrms. Safety limit
+VPP_PER_VRMS = 2 * 2 ** 0.5 # only for a sine wave, the only shape of CH1
 DEFAULT_DUMMY_RESISTANCE = 8 # in ohms
 BOTTOM_DB = -100 # bottom dB in graph
-BINS_BY_INPUT_FRQ={20:1023, 40:1023, 60:833, 80:1023, 100:1000, 120:833, 200:1000, 500:900, 1000:750, 4500:733, 10000:735, 20000:732}
+SIGGEN_FREQS = [20, 40, 60, 80, 100, 120, 200, 500, 1000, 2000, 4500, 5000, 10000, 20000] # in Hz, multiples of 20
+IMPEDANCES = [4, 8, 16] # in ohms
+BIN_WIDTH = 20 # in Hz
+OVERFLOW = 9e37 # the meter sends 9.9e37 when it has no valid value
+MAX_BINS = 1023 # limit of the meter: 20460 Hz
+QUICK_MIN_BINS = 250 # quick FFT: at least up to 5 kHz...
+QUICK_HARMONICS = 5 # ...and at least up to this harmonic
+DEFAULT_FFT_SIZE = 'Complete' # or 'Quick'
 
 fft_bin_width = 20
 non_50_m = 68.4758620689655
@@ -51,14 +55,13 @@ non_50_b = 22.5241379310355
 non_50_m = ((50000-20)/748.0)
 non_50_b = 20
 
+import sys
 import matplotlib
-from matplotlib.widgets import TextBox
 matplotlib.use('TkAgg')
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.ticker import AutoMinorLocator
-from matplotlib.ticker import ScalarFormatter
-import matplotlib.pyplot as plt
+from matplotlib.ticker import NullFormatter
 from matplotlib.figure import Figure
 from tkinter import *
 from tkinter import ttk
@@ -67,31 +70,211 @@ import time
 import math
 import threading
 from tkinter import messagebox
+import errno
+import queue
+import traceback
 import serial
-import numpy as np #for data sim
-from heapq import nsmallest, nlargest
+from serial.tools import list_ports
 from scipy.signal import find_peaks
-import operator
+
+WINDOWS = sys.platform == 'win32'
+PORT = PORT_WINDOWS if WINDOWS else PORT_LINUX
+SCALE = 1 # only changes on Windows, if the screen is too small for the original layout
+
+def px(n):
+    return round(n * SCALE)
+
+def setup_window(window):
+    """On Windows: open maximized, and reduce the layout (1040 pixels high) if it does not fit"""
+    global SCALE
+    if not WINDOWS: return
+    # 90 pixels for the title bar and the task bar
+    SCALE = min(1, (window.winfo_screenheight() - 90) / 1040, window.winfo_screenwidth() / 1900)
+    window.tk.call('tk', 'scaling', float(window.tk.call('tk', 'scaling')) * SCALE) # size of the fonts
+    window.geometry('%dx%d' % (window.winfo_screenwidth(), window.winfo_screenheight() - 90))
+    window.state('zoomed')
+
+def bins_to_read(size, freq):
+    """Quantity of FFT bins to ask for, from 1 to 1023"""
+    if size == 'Complete': return MAX_BINS
+    # 10 more, because a peak in the last bin can not be recognized
+    return min(MAX_BINS, max(QUICK_MIN_BINS, round(QUICK_HARMONICS * freq / BIN_WIDTH)) + 10)
+
+def bins_table():
+    """Bins for each input frequency, for the help"""
+    lines = ["   Frequency       Quick                  Complete"]
+    for f in SIGGEN_FREQS:
+        q = bins_to_read('Quick', f); c = bins_to_read('Complete', f)
+        lines.append("  %6d Hz    %4d, to %5d Hz     %4d, to %5d Hz" % (f, q, q * BIN_WIDTH, c, c * BIN_WIDTH))
+    return '\n'.join(lines)
+
+HELP_TEXT = """\
+WHAT THIS PROGRAM DOES
+----------------------
+It measures how much an amplifier distorts. A pure tone goes into the
+amplifier, the Keithley 2015 measures what comes out, and the program
+shows the total distortion and a plot with every frequency found.
+
+ generator -> amplifier input -> load (4, 8, 16 ohms) -> Keithley input
+
+Each cycle, until STOP is clicked:
+ 1. The program sets the generator and the type of measurement.
+ 2. The meter measures frequency, level and distortion.
+ 3. The meter measures again, now with 20 Hz bins, and sends the FFT.
+ 4. The program draws the plot and starts again.
+The FFT has hundreds of values and the serial port is slow, so each cycle
+takes several seconds.
+
+PARAMETERS
+----------
+- THD: harmonics only, compared with the fundamental (the tone).
+- THDN: harmonics plus noise, compared with the signal.
+- SINAD: the whole signal compared with noise and distortion, in dB. The
+  higher, the cleaner.
+- Harm. Qty: last harmonic included in THD, from 2 to 64. With 8, the
+  harmonics 2 to 8 are added. It is disabled in THDN and SINAD, which by
+  definition include everything that is not the fundamental.
+- Use internal SIG-GEN (CH1): on, the tone comes from the meter. It is
+  always a sine wave. Off, use your own generator, with a frequency that
+  is a multiple of 20 Hz.
+- SIG-GEN frequency and amplitude: the amplitude can be typed in Vrms or
+  Vpp, with a maximum of 2 Vrms (5.657 Vpp). Start low with an amplifier.
+- FFT size: Complete reads the 1023 bins, up to 20460 Hz. Quick reads only
+  the first ones, up to the 5th harmonic and never less than 5 kHz, so each
+  cycle is shorter. The quantity of bins is shown next to it.
+- Y axis bottom, start freq., stop freq.: only change the view. They do
+  not change the measurement.
+- Calculate power, dummy load impedance: see below.
+- debug: prints the serial port traffic on the terminal.
+- VFD display: turns the display of the meter on or off.
+OVERFLOW in a result means that the meter had no valid value: check the
+connections and the level of the signal.
+
+WHAT THE METER DOES
+-------------------
+It takes samples of the input, calculates the FFT in its own processor
+(DSP) and returns numbers. It does not return the samples.
+ - Frequency of the fundamental, in Hz.
+ - Level, in Vrms. The manual does not make clear if it is only the
+   fundamental. With low distortion the difference is negligible.
+ - THD or THDN in %, or SINAD in dB.
+ - Magnitude of each FFT bin, in dB.
+
+WHAT THE PROGRAM CALCULATES
+---------------------------
+ - THD and THDN in dB: 20 x log10(% / 100). For example, 0.1 % is -60 dB.
+ - Frequency of each bin: bin number x 20 Hz.
+ - Level of each bin relative to the highest one, which becomes 0 dB.
+ - Peaks: the 10 highest of the visible part of the plot.
+ - Power: Vrms x Vrms / load impedance. It is only right if the Keithley is
+   measuring on that load.
+
+HOW THE FFT IS CALCULATED
+-------------------------
+The meter compares the samples with a sine wave of 20 Hz, then 40 Hz, 60 Hz
+and so on. If the signal contains that frequency the result is high, if
+not it is close to zero. The FFT is a fast way to do all of them together.
+
+Each result is kept in a "bin", a box for one frequency and its closest
+neighbors. Here there is one every 20 Hz: bin 1 is 20 Hz, bin 50 is
+1000 Hz. The width is 1 / capture time: 20 Hz means 50 ms of signal.
+
+The meter can return up to 1023 bins, which is 20460 Hz. With Quick, the
+program asks for fewer. The magnitudes are the same, there are just fewer
+of them:
+
+@BINS@
+
+Without internal SIG-GEN, Quick uses the frequency measured by the meter.
+
+NO WINDOW (HANN, HAMMING) IS APPLIED
+------------------------------------
+A window reduces the energy that leaks to other bins when the signal does
+not fit exactly in one. It must be applied to the samples, or to bins with
+phase, and the meter only returns magnitudes. So it can not be done here.
+
+Keithley does not document it, but the shape of the measured peaks matches
+a rectangular window, which is the same as no window.
+
+It is not a problem with the internal generator: all the frequencies
+offered are multiples of 20 Hz, so each one falls exactly in its bin. With
+an external generator that is not exact, the peak gets wider at its base
+and can hide small harmonics.
+
+HOW THE PLOT IS DRAWN
+---------------------
+- Horizontal axis: frequency, in logarithmic scale. From 100 to 1000 Hz
+  there is the same distance as from 1000 to 10000 Hz.
+- Vertical axis: level in dB, relative to the highest peak.
+     -20 dB = 10 %      -40 dB = 1 %
+     -60 dB = 0.1 %     -80 dB = 0.01 %
+- Blue line: joins the values of all the bins.
+- Cyan crosses: the 10 highest peaks.
+- Red dotted line: peak closest to the cursor. Its frequency and level are
+  shown below the plot.
+Each new FFT replaces the previous one. There is no averaging.
+
+HOW TO READ IT
+--------------
+- Highest peak: the fundamental.
+- Peaks at 2, 3, 4... times its frequency: harmonics, that is, distortion.
+- Peaks at 50 Hz: mains hum. At 100, 200, 300 Hz: ripple of the power
+  supply (60 and 120, 240, 360 Hz in 60 Hz countries).
+- Irregular line at the bottom: noise.
+With tones of 20, 40, 100 or 200 Hz, harmonics can fall on the ripple and
+can not be told apart. 120 Hz is a better choice with 50 Hz mains.
+
+The internal generator has its own distortion: up to -64 dB (0.06 %) by
+specification. To know yours, connect it straight to the meter input.
+
+MOUSE
+-----
+- Move: shows the closest value and peak.
+- Wheel: zoom in or out.
+- Click, hold and drag to the right: lowers the upper limit (stop freq.).
+- Click, hold and drag to the left: raises the lower limit (start freq.).
+  Going back before releasing the button undoes it. To see everything again
+  use the wheel, or start freq. and stop freq.
+
+BUTTONS
+-------
+- START / STOP: STOP interrupts the measurement and turns the generator
+  off. Incomplete data is discarded and the last complete plot remains.
+- EXPORT: saves the last FFT (frequency and dB) to fft.csv, replacing the
+  previous file.
+- QUIT: stops, turns the generator off and exits.
+"""
+
+class KeithleyTimeout(Exception):
+    """The meter did not answer in time"""
+
+class Stopped(Exception):
+    """STOP was clicked during a measurement"""
 
 class mclass:
     def __init__(self,  window):
         self.ser = serial.Serial()
         self.window = window
 
-        self.running = False
+        self.running = False            # a measurement is in progress
+        self.closing = False            # QUIT was clicked while measuring
+        self.connected = False
+        self.worker = None              # measuring thread, the only one that uses the port while running
+        self.stop_event = threading.Event()
+        self.abortable = False          # True while STOP can interrupt the communication
+        self.results = queue.Queue()    # thread -> window: measurements
+        self.cmd_queue = queue.Queue()  # window -> thread: commands to send between measurements
+        self.worker_error = None        # (title, message) if the thread ended because of an error
+        self.siggen_maybe_on = False    # the generator could not be turned off
         self.plot_packed = 0 # avoid a re pack when refreshing plot
-        self.fundamental_vrms = float(0) # set some initial value
-        self.avoid_exit=0 # just in case we are waiting for FFT bins and try to exit before getting the entire response
-        self.on_mouse_routine = 0
-        self.leftb=0 #mouse button pressed
-        self.xinit_pos=0
-        self.xcurr_pos=0
+        self.fundamental_vrms = None    # nothing measured yet
+        self.drag = None # (x in pixels, start freq., stop freq.) when the mouse button was pressed
 
         self.str_measurement_type = StringVar()
         if SIM:
             np.random.seed(42) # for data sim
         else:
-            self.start_serial()
+            self.window.after(100, self.start_serial)
 
         # FFT data for plot
         self.x1 = []
@@ -100,8 +283,11 @@ class mclass:
             #self.x1 = [20, 50, 100, 200, 500, 900, 1000, 1060, 1080, 2000, 5000, 7500, 10000, 20000]
             #self.y1 = [-80, -70, -60, -82, -56, -75, 0, -70, -65, -70, -85, -82, -92, -75]
             df=pd.read_csv("fft_testdata.csv")
-            self.x1 = df["bin"].values.tolist()
-            self.y1 = df["dB"].values.tolist()
+            # the file has 750 bins. The rest, up to 1023, is made up noise
+            extra = MAX_BINS - len(df)
+            self.x1 = df["bin"].values.tolist() + [BIN_WIDTH * (len(df) + i + 1) for i in range(extra)]
+            self.y1 = df["dB"].values.tolist() + np.random.uniform(-110, -92, extra).tolist()
+        self.sim_x, self.sim_y = self.x1, self.y1
 
         #setup UI
         #self.window['bg'] = 'silver'
@@ -110,73 +296,80 @@ class mclass:
         self.lbl_title.pack(ipady=15, expand=False, side=TOP)
 
         self.lbl_harm_qty = Label(window, text = "Measure:", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_harm_qty.place(x = 40, y = 100)
+        self.lbl_harm_qty.place(x = px(40), y = px(100))
 
         self.lbl_harm_qty = Label(window, text = "Harm. Qty", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_harm_qty.place(x = 40, y = 200)
+        self.lbl_harm_qty.place(x = px(40), y = px(200))
         self.str_harm_qty = StringVar()
         self.str_harm_qty.set(DEFAULT_QTY_HARM)
         self.str_dB = StringVar()
         self.etr_THD = Entry(window, textvariable=self.str_dB, font=('Courier New', 18), width=14, state=DISABLED)
         self.etr_harm_qty = Entry(window, textvariable=self.str_harm_qty, font=('Courier New', 18), width=4)
-        self.etr_harm_qty.place(x = 245, y = 200)
+        self.etr_harm_qty.place(x = px(245), y = px(200))
 
-        self.siggenFrame = LabelFrame(window, text="", height=210, width=520, background=self.window['bg'])
-        self.siggenFrame.place(x = 30, y = 270)
-        self.lbl_SIGGEN = Label(self.siggenFrame, text="Use internal SIG-GEN", font=('Courier New', 18), wraplength=200, justify='left', background=self.window['bg'])
-        self.lbl_SIGGEN.place(x = 10, y = 10)
+        self.siggenFrame = LabelFrame(window, text="", height=px(210), width=px(520), background=self.window['bg'])
+        self.siggenFrame.place(x = px(30), y = px(270))
+        self.lbl_SIGGEN = Label(self.siggenFrame, text="Use internal SIG-GEN (CH1)", font=('Courier New', 18), wraplength=px(200), justify='left', background=self.window['bg'])
+        self.lbl_SIGGEN.place(x = px(10), y = px(10))
         self.chk_SIGGEN_var = IntVar()
         self.chk_SIGGEN = Checkbutton(self.siggenFrame, variable=self.chk_SIGGEN_var, onvalue = 1, offvalue = 0, height=1, width = 1, font='Helvetica 22', command=self.internal_SIGGEN_click, background=self.window['bg'])
         self.chk_SIGGEN.select()
-        self.chk_SIGGEN.place(x = 190, y = 10)
-        self.lbl_SIGGEN_freq = Label(self.siggenFrame, text="SIG-GEN frequency", font=('Courier New', 18), wraplength=150, justify='left', background=self.window['bg'])
-        self.lbl_SIGGEN_hz = Label(self.siggenFrame, text="Hz", font=('Courier New', 18), wraplength=150, justify='left', background=self.window['bg'])
+        self.chk_SIGGEN.place(x = px(215), y = px(10))
+        self.lbl_SIGGEN_freq = Label(self.siggenFrame, text="SIG-GEN frequency", font=('Courier New', 18), wraplength=px(150), justify='left', background=self.window['bg'])
+        self.lbl_SIGGEN_hz = Label(self.siggenFrame, text="Hz", font=('Courier New', 18), wraplength=px(150), justify='left', background=self.window['bg'])
 
         self.str_SIGGEN_freq = StringVar()
         self.str_SIGGEN_freq.set(DEFAULT_SIGGEN_FREQ)
-        self.cmb_SIGGEN_freq = ttk.Combobox(self.siggenFrame, values=list(BINS_BY_INPUT_FRQ.keys()), textvariable=self.str_SIGGEN_freq, font=('Courier New', 18), width=13)
+        self.cmb_SIGGEN_freq = ttk.Combobox(self.siggenFrame, values=SIGGEN_FREQS, textvariable=self.str_SIGGEN_freq, font=('Courier New', 18), width=13)
         self.cmb_SIGGEN_freq['state'] = 'readonly'
+        self.cmb_SIGGEN_freq.bind('<<ComboboxSelected>>', self.show_bins)
 
 
-        self.lbl_SIGGEN_amp = Label(self.siggenFrame, text="SIG-GEN amplitude", font=('Courier New', 18), wraplength=150, justify='left', background=self.window['bg'])
+        self.lbl_SIGGEN_amp = Label(self.siggenFrame, text="SIG-GEN amplitude", font=('Courier New', 18), wraplength=px(150), justify='left', background=self.window['bg'])
         self.str_SIGGEN_amp = StringVar()
         self.str_SIGGEN_amp.set(DEFAULT_SIGGEN_AMP)
         self.etr_SIGGEN_amp = Entry(self.siggenFrame, textvariable=self.str_SIGGEN_amp, font=('Courier New', 18), width=14, state=DISABLED)
-        self.lbl_SIGGEN_Vrms = Label(self.siggenFrame, text="Vrms", font=('Courier New', 18), wraplength=150, justify='left', background=self.window['bg'])
-        self.internal_SIGGEN_click()
+        self.siggen_unit = 'Vrms' # unit of the value now in the entry
+        self.str_SIGGEN_unit = StringVar()
+        self.str_SIGGEN_unit.set(self.siggen_unit)
+        self.cmb_SIGGEN_unit = ttk.Combobox(self.siggenFrame, values=['Vrms', 'Vpp'], textvariable=self.str_SIGGEN_unit, font=('Courier New', 18), width=4)
+        self.cmb_SIGGEN_unit['state'] = 'readonly'
+        self.cmb_SIGGEN_unit.bind('<<ComboboxSelected>>', self.change_SIGGEN_unit)
+        self.internal_SIGGEN_click(show_bins=False) # FFT size does not exist yet
 
-        self.powerFrame = LabelFrame(window, text="", height=180, width=520, background=self.window['bg'])
-        self.powerFrame.place(x = 30, y = 840)
-        self.lbl_power = Label(self.powerFrame, text="Calculate power", font=('Courier New', 18), wraplength=150, justify='left', background=self.window['bg'])
-        self.lbl_power.place(x = 10, y = 10)
+        self.powerFrame = LabelFrame(window, text="", height=px(180), width=px(520), background=self.window['bg'])
+        self.powerFrame.place(x = px(30), y = px(840))
+        self.lbl_power = Label(self.powerFrame, text="Calculate power", font=('Courier New', 18), wraplength=px(150), justify='left', background=self.window['bg'])
+        self.lbl_power.place(x = px(10), y = px(10))
         self.chk_power_var = IntVar()
         self.chk_power = Checkbutton(self.powerFrame, variable=self.chk_power_var, onvalue = 1, offvalue = 0, height=1, width = 1, font='Helvetica 22', command=self.chk_power_click, background=self.window['bg'])
         self.chk_power.select()
-        self.chk_power.place(x = 190, y = 10)
-        self.lbl_impedance = Label(self.powerFrame, text="dummy load impedance", font=('Courier New', 18), wraplength=150, justify='left', background=self.window['bg'])
+        self.chk_power.place(x = px(190), y = px(10))
+        self.lbl_impedance = Label(self.powerFrame, text="dummy load impedance", font=('Courier New', 18), wraplength=px(150), justify='left', background=self.window['bg'])
         self.str_impedance = StringVar()
         self.str_impedance.set(DEFAULT_DUMMY_RESISTANCE)
-        self.lbl_ohms = Label(self.powerFrame, text="ohms", font=('Courier New', 18), wraplength=150, justify='left', background=self.window['bg'])
-        self.cmb_impedance = ttk.Combobox(self.powerFrame, values=[2, 4, 8, 16], textvariable=self.str_impedance, font=('Courier New', 18), width=13)
+        self.lbl_ohms = Label(self.powerFrame, text="ohms", font=('Courier New', 18), wraplength=px(150), justify='left', background=self.window['bg'])
+        self.cmb_impedance = ttk.Combobox(self.powerFrame, values=IMPEDANCES, textvariable=self.str_impedance, font=('Courier New', 18), width=13)
         self.cmb_impedance['state'] = 'readonly'
-        self.cmb_impedance.place(x = 215, y = 80)
-        self.chk_power_click()
+        self.cmb_impedance.place(x = px(215), y = px(80))
+        self.cmb_impedance.bind('<<ComboboxSelected>>', self.update_power)
 
         # power details
         self.str_power_calculated = StringVar()
         self.lbl_power_calculated = Label(self.powerFrame, textvariable=self.str_power_calculated, font=('Courier New', 18), foreground='blue', background=self.window['bg'])
-        self.lbl_power_calculated.place(x = 215, y = 140)
+        self.lbl_power_calculated.place(x = px(215), y = px(140))
+        self.chk_power_click()
 
         # VFD display
         fm = Frame(window)
-        self.lbl_display = Label(fm, text="VFD display", font=('Courier New', 12), wraplength=150, justify='left', background=self.window['bg'])
+        self.lbl_display = Label(fm, text="VFD display", font=('Courier New', 12), wraplength=px(150), justify='left', background=self.window['bg'])
         self.chk_display_var = IntVar()
         self.chk_display = Checkbutton(fm, variable=self.chk_display_var, onvalue = 1, offvalue = 0, height=1, width = 1, font=('Courier New', 12), command=self.chk_display_click, background=self.window['bg'])
         if DISPLAY: self.chk_display.select()
         self.chk_display.pack(side=RIGHT)
         self.lbl_display.pack(side=RIGHT)
         # debug check
-        self.lbl_debug = Label(fm, text="debug", font=('Courier New', 12), wraplength=150, justify='left', background=self.window['bg'])
+        self.lbl_debug = Label(fm, text="debug", font=('Courier New', 12), wraplength=px(150), justify='left', background=self.window['bg'])
         self.chk_debug_var = IntVar()
         self.chk_debug = Checkbutton(fm, variable=self.chk_debug_var, onvalue = 1, offvalue = 0, height=1, width = 1, font=('Courier New', 12), command=self.chk_debug_click, background=self.window['bg'])
         if DEBUG: self.chk_debug.select()
@@ -184,65 +377,82 @@ class mclass:
         self.lbl_debug.pack(side=RIGHT)
         fm.pack(side=BOTTOM, anchor="se", padx=10, pady=20)
 
+        #FFT size
+        self.lbl_fftsize = Label(window, text="FFT size", font=('Courier New', 18), background=self.window['bg'])
+        self.lbl_fftsize.place(x = px(40), y = px(660))
+        self.str_fftsize = StringVar()
+        self.str_fftsize.set(DEFAULT_FFT_SIZE)
+        self.cmb_fftsize = ttk.Combobox(window, values=['Quick', 'Complete'], textvariable=self.str_fftsize, font=('Courier New', 18), width=9)
+        self.cmb_fftsize['state'] = 'readonly'
+        self.cmb_fftsize.bind('<<ComboboxSelected>>', self.show_bins)
+        self.cmb_fftsize.place(x = px(245), y = px(660))
+        self.str_bins = StringVar()
+        self.lbl_bins = Label(window, textvariable=self.str_bins, font=('Courier New', 18), foreground='blue', background=self.window['bg'])
+        self.lbl_bins.place(x = px(405), y = px(660))
+        self.show_bins()
+
         #y axis bottom value
         self.str_ybottom = StringVar()
         self.str_ybottom.set(BOTTOM_DB)
         self.cmb_ybottom = ttk.Combobox(window, values=[-60, -65, -70, -75, -80,-85, -90, -95, -100, -105, -110, -115, -120], textvariable=self.str_ybottom, font=('Courier New', 18), width=13)
         self.cmb_ybottom['state'] = 'readonly'
-        self.cmb_ybottom.place(x = 245, y = 700)
+        self.cmb_ybottom.place(x = px(245), y = px(700))
         self.lbl_db2 = Label(window, text = "dB", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_db2.place(x = 450, y = 700)
-        self.lbl_ybottom = Label(window, text="Y axis bottom", font=('Courier New', 18), wraplength=200, justify='left', background=self.window['bg'])
-        self.lbl_ybottom.place(x = 40, y = 700)
+        self.lbl_db2.place(x = px(450), y = px(700))
+        self.lbl_ybottom = Label(window, text="Y axis bottom", font=('Courier New', 18), wraplength=px(200), justify='left', background=self.window['bg'])
+        self.lbl_ybottom.place(x = px(40), y = px(700))
 
         #start freq
         self.str_startfreq = StringVar()
         self.str_startfreq.set(20)
         self.cmb_startfreq = ttk.Combobox(window, values=[20, 40, 50, 100, 200, 400, 500, 1000], textvariable=self.str_startfreq, font=('Courier New', 18), width=13)
         self.cmb_startfreq['state'] = 'readonly'
-        self.cmb_startfreq.place(x = 245, y = 740)
+        self.cmb_startfreq.place(x = px(245), y = px(740))
         self.lbl_Hz2 = Label(window, text = "Hz", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_Hz2.place(x = 450, y = 740)
-        self.lbl_ystartfreq = Label(window, text="start freq.", font=('Courier New', 18), wraplength=200, justify='left', background=self.window['bg'])
-        self.lbl_ystartfreq.place(x = 40, y = 740)
+        self.lbl_Hz2.place(x = px(450), y = px(740))
+        self.lbl_ystartfreq = Label(window, text="start freq.", font=('Courier New', 18), wraplength=px(200), justify='left', background=self.window['bg'])
+        self.lbl_ystartfreq.place(x = px(40), y = px(740))
 
         #stop freq
         self.str_stopfreq = StringVar()
         self.str_stopfreq.set(20000)
         self.cmb_stopfreq = ttk.Combobox(window, values=[2000, 4000, 5000, 10000, 20000], textvariable=self.str_stopfreq, font=('Courier New', 18), width=13)
         self.cmb_stopfreq['state'] = 'readonly'
-        self.cmb_stopfreq.place(x = 245, y = 780)
+        self.cmb_stopfreq.place(x = px(245), y = px(780))
         self.lbl_Hz3 = Label(window, text = "Hz", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_Hz3.place(x = 450, y = 780)
-        self.lbl_ystopfreq = Label(window, text="stop  freq.", font=('Courier New', 18), wraplength=200, justify='left', background=self.window['bg'])
-        self.lbl_ystopfreq.place(x = 40, y = 780)
+        self.lbl_Hz3.place(x = px(450), y = px(780))
+        self.lbl_ystopfreq = Label(window, text="stop  freq.", font=('Courier New', 18), wraplength=px(200), justify='left', background=self.window['bg'])
+        self.lbl_ystopfreq.place(x = px(40), y = px(780))
 
+
+        for cmb in (self.cmb_ybottom, self.cmb_startfreq, self.cmb_stopfreq):
+            cmb.bind('<<ComboboxSelected>>', self.replot)
 
         # measurement results
         self.lbl_Fundamental = Label(window, text = "Fundamental", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_Fundamental.place(x = 40, y = 520)
+        self.lbl_Fundamental.place(x = px(40), y = px(520))
         self.str_hz = StringVar()
         self.etr_hz = Entry(window, textvariable=self.str_hz, font=('Courier New', 18), width=14, state=DISABLED)
-        self.etr_hz.place(x = 245, y = 500)
+        self.etr_hz.place(x = px(245), y = px(500))
         self.lbl_freq = Label(window, text = "Hz", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_freq.place(x = 450, y = 505)
+        self.lbl_freq.place(x = px(450), y = px(505))
         self.lbl_vac = Label(window, text = "Vac rms", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_vac.place(x = 450, y = 545)
+        self.lbl_vac.place(x = px(450), y = px(545))
         self.str_vac = StringVar()
         self.etr_vac = Entry(window, textvariable=self.str_vac, font=('Courier New', 18), width=14, state=DISABLED)
-        self.etr_vac.place(x = 245, y = 540)
+        self.etr_vac.place(x = px(245), y = px(540))
         self.str_measurement_type = StringVar()
 
         self.lbl_THD = Label(window, textvariable=self.str_measurement_type, font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_THD.place(x = 40, y = 600)
-        self.etr_THD.place(x = 245, y = 580)
+        self.lbl_THD.place(x = px(40), y = px(600))
+        self.etr_THD.place(x = px(245), y = px(580))
         self.lbl_db = Label(window, text = "dB", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_db.place(x = 450, y = 585)
+        self.lbl_db.place(x = px(450), y = px(585))
         self.lbl_percentage = Label(window, text = "%", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_percentage.place(x = 450, y = 545)
+        self.lbl_percentage.place(x = px(450), y = px(545))
         self.str_perc = StringVar()
         self.etr_perc_THD = Entry(window, textvariable=self.str_perc, font=('Courier New', 18), width=14, state=DISABLED)
-        self.etr_perc_THD.place(x = 245, y = 620)
+        self.etr_perc_THD.place(x = px(245), y = px(620))
 
         # TYPE OF MEASUREMENT radio button
         self.rad_var = IntVar()
@@ -250,29 +460,37 @@ class mclass:
         self.rad_thd = Radiobutton(window, variable=self.rad_var, text=self.rad_values[0], value=0, font=('Courier New', 18), command=self.change_measurement_type, background=self.window['bg'])
         self.rad_thd.invoke()
         self.rad_thd.select()
-        self.rad_thd.place(x = 230, y = 60)
+        self.rad_thd.place(x = px(230), y = px(60))
         self.rad_thdn = Radiobutton(window, variable=self.rad_var, text=self.rad_values[1], value=1, font=('Courier New', 18), command=self.change_measurement_type, background=self.window['bg'])
-        self.rad_thdn.place(x = 230, y = 100)
+        self.rad_thdn.place(x = px(230), y = px(100))
         self.rad_sinad = Radiobutton(window, variable=self.rad_var, text=self.rad_values[2], value=2, font=('Courier New', 18), command=self.change_measurement_type, background=self.window['bg'])
-        self.rad_sinad.place(x = 230, y = 140)
+        self.rad_sinad.place(x = px(230), y = px(140))
 
         # buttons
         self.but_quit = Button(window, text="QUIT", command=self.quit, font=('Courier New', 18))
-        self.but_quit.place(x=620, y=980)
+        self.but_quit.place(x = px(620), y = px(980))
         self.but_start = Button(window, text="START", command=self.change_state, font=('Courier New', 18))
-        self.but_start.place(x=760, y=980)
+        self.but_start.place(x = px(760), y = px(980))
         self.but_export = Button(window, text="EXPORT", command=self.export, font=('Courier New', 18))
-        self.but_export.place(x=900, y=980)
+        self.but_export.place(x = px(900), y = px(980))
+
+        self.but_help = Canvas(window, width=px(44), height=px(44), highlightthickness=0, cursor='hand2', background=self.window['bg'])
+        self.but_help.create_oval(px(2), px(2), px(42), px(42), fill='#1C5AAC', outline='')
+        self.but_help.create_text(px(22), px(22), text='?', fill='white', font=('Courier New', 18, 'bold'))
+        self.but_help.bind('<Button-1>', self.show_help)
+        self.but_help.place(x = px(1050), y = px(980))
+        self.help_window = None
 
         # label for cursor location
         self.str_harm_details = StringVar()
         self.lbl_harm_details = Label(window, textvariable=self.str_harm_details, font=('Courier New', 18, 'bold'), background=self.window['bg'])
-        self.lbl_harm_details.place(x = 600, y = 840)
+        self.lbl_harm_details.place(x = px(600), y = px(840))
         self.vline = None
         self.annotate = None
         self.plotline = None
         self.plotpeaks = None
         self.current_peak = None
+        self.peaks_indexes = []
 
         #focus
         self.etr_harm_qty.icursor(1)
@@ -280,55 +498,114 @@ class mclass:
         #self.but_start.focus_set()
         #END UI
 
+    def show_help(self, event=None):
+        if self.help_window and self.help_window.winfo_exists():
+            self.help_window.lift()
+            return
+        self.help_window = Toplevel(self.window)
+        self.help_window.title("Help - Keithley 2015 FFT")
+        self.help_window.transient(self.window)
+        txt = Text(self.help_window, font=('Courier New', 12), width=78, height=36, padx=15, pady=15)
+        txt.insert('1.0', HELP_TEXT.replace('@BINS@', bins_table()))
+        txt.config(state='disabled')
+        Button(self.help_window, text="CLOSE", command=self.help_window.destroy, font=('Courier New', 14)).pack(side=BOTTOM, pady=10)
+        bar = Scrollbar(self.help_window, command=txt.yview)
+        bar.pack(side=RIGHT, fill=Y)
+        txt.config(yscrollcommand=bar.set)
+        txt.pack(side=LEFT, fill=BOTH, expand=True)
+
+    #### serial port
     def start_serial(self):
-        if SIM: return
+        """Open the port and prepare the meter. Returns True if everything went well"""
+        if self.connected: return True
         try:
-            self.ser.port='/dev/ttyUSB0'
+            self.ser.port=PORT
             self.ser.baudrate=19200
-            self.ser.timeout=0
+            self.ser.timeout=0.1 # read() adds the real limit, see TIMEOUT
             self.ser.parity=serial.PARITY_NONE
             self.ser.stopbits=serial.STOPBITS_ONE
             self.ser.bytesize=serial.EIGHTBITS
             self.ser.xonxoff=False
             self.ser.open()
-            if not DISPLAY: self.send_cmd('DISP:ENAB OFF')
-            else: self.send_cmd('DISP:ENAB ON')
             self.send_cmd('*RST')
             self.send_cmd(':INITiate:CONTinuous OFF;:ABORt')
-            self.send_cmd('*OPC?')
-            resp = self.send_cmd('*IDN?')
+            self.send_cmd('*OPC?', TIMEOUT_CONNECT)
+            resp = self.send_cmd('*IDN?', TIMEOUT_CONNECT)
             if DEBUG:
                 print('version: {}'.format(repr(resp)))
-        except:
-            if (not self.ser.isOpen()):
-                print("ERROR opening serial")
-                return -1
+            self.send_cmd(self.display_cmd())
+            self.connected = True
+            return True
+        except KeithleyTimeout as e:
+            title = "No answer from the meter"
+            msg = ("Port %s was opened, but the meter does not answer.\n\nCheck that it is on, that RS-232 is "
+                   "selected, that it is set to 19200 baud and that its terminator is CR.\n\n%s" % (PORT, e))
+        except serial.SerialException as e:
+            title = "Serial port error"
+            # on Windows pyserial leaves errno empty and only gives the cause in the text
+            if e.errno == errno.ENOENT or 'FileNotFoundError' in str(e):
+                ports = ', '.join(p.device for p in list_ports.comports()) or 'none'
+                msg = ("Port %s does not exist.\n\nCheck that the USB-serial adapter is plugged in, and the "
+                       "port set at the top of the program.\n\nPorts found: %s" % (PORT, ports))
+            elif 'PermissionError' in str(e) or e.errno == errno.EBUSY:
+                msg = "Port %s is being used by another program." % PORT
+            elif e.errno == errno.EACCES:
+                msg = ("No permission to use %s.\n\nAdd your user to the group that owns the port "
+                       "(uucp on Arch, dialout on Debian/Ubuntu) and log in again." % PORT)
+            else:
+                msg = "Port %s failed. Was the adapter unplugged?\n\n%s" % (PORT, e)
+        except: # anything else, such as an unreadable answer because of a wrong baud rate
+            title = "Connection error"
+            msg = "%s: %s" % sys.exc_info()[:2]
+        self.close_serial()
+        print("ERROR: %s: %s" % (title, msg))
+        messagebox.showerror(title, msg)
+        return False
+
+    def close_serial(self):
+        """Turn the VFD display back on and close the port"""
+        self.connected = False
+        if not self.ser.is_open: return
+        try:
+            self.send_cmd('DISP:ENAB ON')
+        except (serial.SerialException, OSError) as e:
+            print("Could not turn the display back on:", e)
+        finally:
+            self.ser.close()
 
     def write(self, s, term = '\r'):
         if DEBUG: print('TX >> ', s)
-        self.ser.write(str.encode(s))
-        if term:
-            self.ser.write(b'\r')
+        self.ser.write(str.encode(s + term))
         self.ser.flush()
 
-    def read(self):
-        buf = []
+    def check_stop(self):
+        if self.abortable and self.stop_event.is_set(): raise Stopped()
 
-        while True:
-            c = self.ser.read(1)
-            if c == b'\r':
-                s = b''.join(buf).decode('ascii')
-                if DEBUG: print("RX << ", repr(s))
-                return s.strip()
-            else:
-                buf.append(c)
+    def read(self, timeout):
+        """Read one answer. The limit is the time without receiving anything, not the total time"""
+        buf = bytearray()
+        last = time.monotonic()
+        while not buf.endswith(b'\r'):
+            self.check_stop()
+            # up to the end of the answer, or what arrives in 0.1 seconds
+            data = self.ser.read_until(b'\r', 256)
+            if data:
+                buf += data
+                last = time.monotonic()
+            elif time.monotonic() - last > timeout:
+                raise KeithleyTimeout("Nothing received in %s seconds." % timeout)
+        s = buf.decode('ascii')
+        if DEBUG: print("RX << ", repr(s))
+        return s.strip()
 
-    def send_cmd(self, cmd):
+    def send_cmd(self, cmd, timeout=TIMEOUT):
+        self.check_stop()
+        if '?' in cmd: self.ser.reset_input_buffer() # drop any late answer
         self.write(cmd)
         time.sleep(0.05)
 
         if '?' in cmd:
-            response = self.read()
+            response = self.read(timeout)
 
             if ',' in response:
                 response = response.split(',')
@@ -337,47 +614,90 @@ class mclass:
         else:
             return None
 
-    def measure_vca(self):
-        if self.chk_power_var.get() == 0: return
+    def update_power(self, event=None):
+        """Power of the last measurement"""
+        if self.chk_power_var.get() == 0 or self.fundamental_vrms is None: return
+        if self.fundamental_vrms >= OVERFLOW:
+            self.str_power_calculated.set('OVERFLOW')
+            return
+        power = self.fundamental_vrms ** 2 / int(self.str_impedance.get())
+        self.str_power_calculated.set(format(self.fundamental_vrms, '.3f') + "Vrms - " + format(power, '.2f') + "Wrms")
 
-        if not SIM:
-            #measure Vca in equipment - with VCA mode
-            #self.send_cmd(':SENS:FUNC \'VOLT:AC\'')
-            #self.send_cmd(':SENS:VOLT:AC:RANG:AUTO ON')
-            #self.send_cmd(':SENS:VOLT:AC:DET:BAND 300') # 300Hz-300kHz
-            #self.send_cmd(':SENS:VOLT:AC:NPLC 1') # FAST is 0.1 in AC. 1 is MED and 10 is SLOW.
-            #self.send_cmd(':SENS:VOLT:AC:DIG 4') # must be 4-7
-            #self.send_cmd(':SENS:VOLT:AC:AVER:STAT OFF')
-            #self.send_cmd(':TRIG:COUN 1')
-            #res = self.send_cmd(':READ?')
+    # the meter only works in Vrms
+    def siggen_vrms(self):
+        """Amplitude of the entry in Vrms. Raises ValueError if it is not a number or is out of limits"""
+        value = float(self.str_SIGGEN_amp.get().replace(',', '.'))
+        if self.siggen_unit == 'Vpp': value /= VPP_PER_VRMS
+        value = round(value, 3) # resolution of the generator: 1 mV
+        if not 0 <= value <= MAX_SIGGEN_AMP: raise ValueError("out of limits")
+        return value
 
-            #take Vca from previous measurement - taken on DIST mode
-            res = format(self.fundamental_vrms, '.3f')
+    def change_SIGGEN_unit(self, event=None):
+        """Convert the value of the entry, so the real amplitude does not change with the unit"""
+        unit = self.str_SIGGEN_unit.get()
+        if unit == self.siggen_unit: return
+        try:
+            value = float(self.str_SIGGEN_amp.get().replace(',', '.'))
+            value = value * VPP_PER_VRMS if unit == 'Vpp' else value / VPP_PER_VRMS
+            self.str_SIGGEN_amp.set('%g' % round(value, 3))
+        except ValueError:
+            pass # not a number: START will report it
+        self.siggen_unit = unit
 
-
-            resp = float(res) ** 2 / int(self.str_impedance.get())
-            self.str_power_calculated.set(format(float(res), '.3f') + "Vrms - " + format(resp, '.2f') + "Wrms")
-        else:
-            self.str_power_calculated.set("0.997Vrms - 0.12 Wrms")
-
+    def read_params(self):
+        """Check and collect what the thread needs, because it must not touch the window.
+        Returns None if something is not valid, before sending anything to the meter"""
+        harm = None # not used in THDN and SINAD
+        if self.harm_is_used():
+            try:
+                harm = int(self.str_harm_qty.get())
+                if not 2 <= harm <= 64: raise ValueError("out of limits")
+            except ValueError:
+                messagebox.showerror("Harm. Qty", "The quantity of harmonics must be a whole number between 2 and 64.")
+                self.etr_harm_qty.focus_set()
+                return None
+        siggen = self.chk_SIGGEN_var.get() == 1
+        amp = None
+        if siggen:
+            try:
+                amp = self.siggen_vrms()
+            except ValueError:
+                messagebox.showerror("SIG-GEN amplitude", "The amplitude must be a number between 0 and %g Vrms (%.3f Vpp)."
+                                     % (MAX_SIGGEN_AMP, MAX_SIGGEN_AMP * VPP_PER_VRMS))
+                self.etr_SIGGEN_amp.focus_set()
+                return None
+        # these are chosen from a list, so they should always be valid
+        try:
+            freq = int(self.str_SIGGEN_freq.get())
+            if freq not in SIGGEN_FREQS: raise ValueError("not in the list")
+        except ValueError:
+            messagebox.showerror("SIG-GEN frequency", "The frequency must be one of these, in Hz:\n\n%s" % ', '.join(map(str, SIGGEN_FREQS)))
+            return None
+        if self.chk_power_var.get() == 1:
+            try:
+                if int(self.str_impedance.get()) not in IMPEDANCES: raise ValueError("not in the list")
+            except ValueError:
+                messagebox.showerror("Dummy load impedance", "The impedance must be one of these, in ohms: %s" % ', '.join(map(str, IMPEDANCES)))
+                return None
+        return {'harm': harm, 'siggen': siggen, 'amp': amp, 'freq': freq, 'size': self.str_fftsize.get(),
+                'type': self.rad_values[int(self.rad_var.get())]}
 
     #enable en setup internal SIG GEN
-    def enable_siggen(self):
-        if not SIM and self.chk_SIGGEN_var.get() == 1:
+    def enable_siggen(self, p):
+        if not SIM and p['siggen']:
             if DEBUG: print("Setting up internal SIGGEN")
             #self.send_cmd(':SENS:DIST:FREQ:AUTO OFF')
-            self.send_cmd(':OUTP:FREQ ' + self.str_SIGGEN_freq.get()) #;set frequency in Hz
+            self.send_cmd(':OUTP:FREQ %d' % p['freq']) #;set frequency in Hz
             self.send_cmd(':OUTP:IMP HIZ') #;set high impedance source
-            self.send_cmd(':OUTP:AMPL ' + self.str_SIGGEN_amp.get()) #;set amplitude in Vrms
+            self.send_cmd(':OUTP:AMPL %.3f' % p['amp']) #;set amplitude in Vrms
             self.send_cmd(':OUTP:CHAN2 ISINE') #;select inverted sine
             self.send_cmd(':OUTP ON') #;turn on source
 
-    def setup_thd_measurement(self):
+    def setup_thd_measurement(self, p):
         if DEBUG: print("setup THD measurement")
-        if SIM: return
         self.send_cmd(':SENS:FUNC \'DIST\'')
-        self.send_cmd(':SENS:DIST:TYPE ' + self.rad_values[int(self.rad_var.get())])
-        self.send_cmd(':SENS:DIST:HARM ' + "{0:02d}".format(int(self.str_harm_qty.get())))
+        self.send_cmd(':SENS:DIST:TYPE ' + p['type'])
+        if p['harm'] is not None: self.send_cmd(':SENS:DIST:HARM ' + "{0:02d}".format(p['harm']))
         self.send_cmd(':UNIT:DIST PERC')
         self.send_cmd(':SENS:DIST:SFIL NONE')
         #self.send_cmd(':SENS:DIST:SFIL CCITT')   #DOES NOT WORK
@@ -388,6 +708,13 @@ class mclass:
 
         self.send_cmd(':SENS:DIST:RANG:AUTO ON')
         #self.send_cmd(':SENS:DIST:FREQ:AUTO ON')
+
+    def to_text(self, value):
+        return format(value, '.6f') if abs(value) < OVERFLOW else 'OVERFLOW'
+
+    def perc_to_dB(self, perc):
+        if perc >= OVERFLOW: return 'OVERFLOW'
+        return format(20 * math.log10(perc / 100), '.6f') if perc > 0 else '-'
 
     # FFT Bin number to frequency midpoint empirically derived
     # since I can't find documentation on the FFT:BINS cmd
@@ -413,7 +740,7 @@ class mclass:
 #        return int(m*x + b)
 
 
-    def measure_thd(self):
+    def measure_thd(self, p):
         """
         *RST                                       ;start from defaults
         :SENS:FUNC 'DIST'                          ;select distortion function
@@ -436,121 +763,76 @@ class mclass:
         #:SENS:DIST:HARM:MAGN? 02,06                ;query individual harmonic levels
         """
         if SIM:
-            new_textHz = "1000.01300"
-            new_textVac = "0.997453"
-            new_textdB = "-72.086433"
-            new_textperc = "0.019134"
-            self.str_hz.set(new_textHz)
-            self.str_vac.set(new_textVac)
-            self.str_dB.set(new_textdB)
-            self.str_perc.set(new_textperc)
-            self.fundamental_vrms = float(new_textVac)
-            self.fundamental_freq = new_textHz
+            if self.stop_event.wait(UPDATE_INTERVAL): raise Stopped()
+            perc, dB = ('', "72.086433") if p['type'] == 'SINAD' else ("0.019134", self.perc_to_dB(0.019134))
+            self.results.put(('thd', {'hz': "1000.01300", 'vrms': 0.997453, 'dB': dB, 'perc': perc}))
+            self.sim_y = list(self.sim_y)
+            self.sim_y[2] -= 2
+            if self.sim_y[2] <= -90: self.sim_y[2] += 75
+            n = bins_to_read(p['size'], p['freq'])
+            self.results.put(('fft', (self.sim_x[:n], self.sim_y[:n])))
+            return
+
+        self.setup_thd_measurement(p)
+        #if self.str_SIGGEN_freq != "20" and fft_bin_width != 20: self.send_cmd(':SENS:DIST:FREQ:AUTO ON')
+        self.send_cmd(':SENS:DIST:FREQ:AUTO ON')
+
+        # one single reading: in percent, or in dB for SINAD
+        sinad = p['type'] == 'SINAD'
+        self.send_cmd(':UNIT:DIST DB' if sinad else ':UNIT:DIST PERC')
+        self.send_cmd(':READ?')
+        # fundamental amplitude in Vrms
+        vrms = float(self.send_cmd(':SENS:DIST:RMS?'))
+        # frequency calculated
+        hz = float(self.send_cmd(':SENS:DIST:FREQ:SET?'))
+        # THD, THDN or SINAD of that reading
+        dist = float(self.send_cmd(':SENS:DIST:' + p['type'] + '?'))
+        if sinad:
+            perc = ''
+            dB = self.to_text(dist)
         else:
+            perc = self.to_text(dist)
+            dB = self.perc_to_dB(dist)
+        if DEBUG: print("freq: %s Hz, amplitude: %s Vrms, %s: %s %%, %s dB" % (hz, vrms, p['type'], perc, dB))
+        self.results.put(('thd', {'hz': self.to_text(hz), 'vrms': vrms, 'dB': dB, 'perc': perc}))
 
-            self.setup_thd_measurement()
-            #if self.str_SIGGEN_freq != "20" and fft_bin_width != 20: self.send_cmd(':SENS:DIST:FREQ:AUTO ON')
-            self.send_cmd(':SENS:DIST:FREQ:AUTO ON')
+        self.setup_thd_measurement(p)
+        self.send_cmd(':SENS:DIST:FREQ 20') # attempt 20 Hz bins
+        self.send_cmd(':INIT')
+        self.send_cmd('*OPC?')
 
-            self.send_cmd(':UNIT:DIST PERC')
+        binsn = bins_to_read(p['size'], p['freq'] if p['siggen'] else hz)
+        if DEBUG: print("input freq: ", hz, "bins: ", binsn)
+        bins_raw = [float(i) for i in self.send_cmd(':DIST:FFT:BINS? 1,%s' % binsn, TIMEOUT_BINS)]
 
-            # return dist in percent
-            res = self.send_cmd(':READ?')
-            if DEBUG: print("## returned dist %", res)
-            if res != '': res = format(float(res), '.6f')
-            if DEBUG: print("% dist: " + res)
+        # For some reason, the Keithley 2015 returns 9.91e+37 when it's out of
+        # range, prune these values
+        for i in range(0, len(bins_raw)):
+            if bins_raw[i] > 200:
+                print("Pruning FFT bins after and including {}".format(i))
+                bins_raw=bins_raw[0:i]
+                break
+        if not bins_raw: raise ValueError("the FFT has no valid bins")
 
-            # return fundamental amplitude in Vrms
-            res = self.send_cmd(':SENS:DIST:RMS?')
-            if res != '': self.fundamental_vrms = float(res)
-            res = format(self.fundamental_vrms, '.6f')
-            self.str_vac.set(res)
-            if DEBUG: print("fundamental amplitude in Vrms: " + res)
+        # Normalize FFT
+        max_mag = max(bins_raw)
+        if DEBUG: print("Maximum magnitude of FFT = {}".format(max_mag))
+        x = [self.bin_to_freq_mid(i) for i in range(len(bins_raw))]
+        self.results.put(('fft', (x, [i - max_mag for i in bins_raw])))
 
-            # return frequency calculated
-            res =  self.send_cmd(':SENS:DIST:FREQ:SET?')
-            self.fundamental_freq = format(float(res), '.6f')
-            self.str_hz.set(self.fundamental_freq)
-            if DEBUG: print("fundamental freq in Hz: " + self.fundamental_freq)
-
-            # return THD/THDN %
-            self.dist_perc = format(float(self.send_cmd(':SENS:DIST:' + self.rad_values[int(self.rad_var.get())] + '?')), '.6f')
-            self.str_perc.set(self.dist_perc)
-            if DEBUG: print("measured [%] " + self.rad_values[int(self.rad_var.get())] + ": " + self.dist_perc + " %")
-
-            # return THD/THDN in dB
-            self.send_cmd(':UNIT:DIST DB')
-            res = self.send_cmd(':READ?')
-            res = format(float(res), '.6f')
-            self.str_dB.set(res)
-            self.dist_db = format(float(self.send_cmd(':SENS:DIST:' + self.rad_values[int(self.rad_var.get())] + '?')), '.6f')
-            #if DEBUG:
-            #    print("dist in dB: " + res)
-            #    print("measured [dB] " + self.rad_values[int(self.rad_var.get())] + ": " + self.dist_db + " dB")
-
-            self.setup_thd_measurement()
-            #if self.str_SIGGEN_freq == "20" and fft_bin_width == 20:
-            #if fft_bin_width == 20:
-            self.send_cmd(':SENS:DIST:FREQ 20') # attempt 20 Hz bins
-
-            self.send_cmd(':INIT')
-            self.send_cmd('*OPC?')
-
-            #res = self.send_cmd(':SENS:DIST:RMS?')
-            #res = format(res, '.6f')
-            #if DEBUG: print("new RMS amplitude in Vrms: " + res)
-
-            self.avoid_exit=1
-            #TODO1
-            if DEBUG: print("input freq: " , self.str_SIGGEN_freq.get())
-            if DEBUG: print("bins: " , BINS_BY_INPUT_FRQ[int(self.str_SIGGEN_freq.get())])
-            binsn = BINS_BY_INPUT_FRQ[int(self.str_SIGGEN_freq.get())]
-            #bins_raw = [float(i) for i in self.send_cmd(':DIST:FFT:BINS? 1,1023')]
-            bins_raw = [float(i) for i in self.send_cmd(':DIST:FFT:BINS? 1,%s' % binsn)]
-
-            self.avoid_exit=0
-            # For some reason, the Keithley 2015 returns 9.91e+37 when it's out of
-            # range, prune these values
-            for i in range(0, len(bins_raw)):
-                x = bins_raw[i]
-                if x > 200:
-                    print("Pruning FFT bins after and including {}".format(i))
-                    bins_raw=bins_raw[0:i]
-                    break
-
-            max_mag = max(bins_raw)
-            if DEBUG: print("Maximum magnitude of FFT = {}".format(max_mag))
-            # Normalize FFT
-            bins = [i - max_mag for i in bins_raw]
-            self.x1 = []
-            self.y1 = []
-            bin_ref = 0
-            bin_freq = 0
-
-            for i in range(0, len(bins)):
-                freq = self.bin_to_freq_mid(i)
-                if math.isclose(bins[i], 0, rel_tol=1e-5):
-                    bin_ref = i
-                    bin_freq = freq
-                #print("{}, {}, {}".format(i, freq, bins[i]))
-                self.x1.append(freq)
-                self.y1.append(bins[i])
-
-             # bnoise is garbage at bin width = 20
-             #if fft_bin_width != 20:
-             #    bnoise = float(dmm.cmd(':SENSe:DISTortion:BNoIse?'))
-             #else:
-             #    bnoise = 0
-             #bnoise_uv = bnoise * 1E6
-             #print('Background Noise: {} uVrms'.format(float(bnoise_uv)))
-
+    def display_cmd(self):
+        return 'DISP:ENAB ON' if self.chk_display_var.get() else 'DISP:ENAB OFF'
 
     def chk_display_click(self):
-        if SIM: return
-        if int(self.chk_display_var.get()):
-            self.send_cmd('DISP:ENAB ON')
-        else:
-            self.send_cmd('DISP:ENAB OFF')
+        if SIM or not self.connected: return # if not connected, it is applied when connecting
+        if self.running:
+            self.cmd_queue.put(self.display_cmd()) # only the thread uses the port while measuring
+            return
+        try:
+            self.send_cmd(self.display_cmd())
+        except (serial.SerialException, OSError) as e:
+            self.close_serial()
+            messagebox.showerror("Serial error", "Connection lost.\n\n%s" % e)
 
     def chk_debug_click(self):
         global DEBUG
@@ -565,11 +847,13 @@ class mclass:
             self.str_power_calculated.set("")
         else:
             self.cmb_impedance['state'] = 'readonly'
-            self.lbl_impedance.place(x = 10, y = 80)
-            self.lbl_ohms.place(x = 280, y = 80)
-            self.cmb_impedance.place(x = 215, y = 80)
+            self.lbl_impedance.place(x = px(10), y = px(80))
+            self.lbl_ohms.place(x = px(280), y = px(80))
+            self.cmb_impedance.place(x = px(215), y = px(80))
+            self.update_power()
 
-    def internal_SIGGEN_click(self):
+    def internal_SIGGEN_click(self, show_bins=True):
+        if show_bins: self.show_bins()
         if self.chk_SIGGEN_var.get() == 0:
             #self.etr_SIGGEN_freq.config(state = 'disabled')
             self.cmb_SIGGEN_freq.config(state = 'disabled')
@@ -580,86 +864,186 @@ class mclass:
             self.lbl_SIGGEN_amp.place_forget()
             self.etr_SIGGEN_amp.place_forget()
             self.lbl_SIGGEN_hz.place_forget()
-            self.lbl_SIGGEN_Vrms.place_forget()
+            self.cmb_SIGGEN_unit.place_forget()
         else:
             #self.etr_SIGGEN_freq.config(state = 'normal')
             self.cmb_SIGGEN_freq.config(state = 'readonly')
-            self.lbl_SIGGEN_freq.place(x = 10, y = 80)
-            #self.etr_SIGGEN_freq.place(x = 215, y = 80)
-            self.cmb_SIGGEN_freq.place(x = 215, y = 80)
+            self.lbl_SIGGEN_freq.place(x = px(10), y = px(80))
+            #self.etr_SIGGEN_freq.place(x = px(215), y = px(80))
+            self.cmb_SIGGEN_freq.place(x = px(215), y = px(80))
             ##self.etr_SIGGEN_freq.icursor(len(self.str_SIGGEN_freq.get()))
             #self.etr_SIGGEN_freq.focus_set()
             self.cmb_SIGGEN_freq.focus_set()
             self.etr_SIGGEN_amp.config(state = 'normal')
-            self.lbl_SIGGEN_amp.place(x = 10, y = 140)
-            self.etr_SIGGEN_amp.place(x = 215, y = 140)
-            self.lbl_SIGGEN_hz.place(x = 420, y = 80)
-            self.lbl_SIGGEN_Vrms.place(x = 420, y = 140)
+            self.lbl_SIGGEN_amp.place(x = px(10), y = px(140))
+            self.etr_SIGGEN_amp.place(x = px(215), y = px(140))
+            self.lbl_SIGGEN_hz.place(x = px(420), y = px(80))
+            self.cmb_SIGGEN_unit.place(x = px(425), y = px(140))
+
+    def show_bins(self, event=None):
+        """Quantity of bins of the next FFT. When it arrives, poll() shows the real quantity"""
+        if self.str_fftsize.get() == 'Quick' and self.chk_SIGGEN_var.get() == 0:
+            self.str_bins.set("") # depends on the frequency that the meter finds
+        else:
+            self.str_bins.set("%d bins" % bins_to_read(self.str_fftsize.get(), int(self.str_SIGGEN_freq.get())))
+
+    def harm_is_used(self):
+        return self.rad_values[int(self.rad_var.get())] == 'THD'
 
     def change_measurement_type(self):
+        self.etr_harm_qty.config(state = 'normal' if self.harm_is_used() else 'disabled')
         self.str_measurement_type.set(self.rad_values[int(self.rad_var.get())])
         if (self.rad_var.get() == 2): #SINAD
             self.lbl_percentage.place_forget()
             self.etr_perc_THD.place_forget()
         else:
-            self.lbl_percentage.place(x = 450, y = 625)
-            self.etr_perc_THD.place(x = 245, y = 620)
+            self.lbl_percentage.place(x = px(450), y = px(625))
+            self.etr_perc_THD.place(x = px(245), y = px(620))
 
     def quit(self):
-        if (not SIM and self.ser.isOpen()):
-            self.ser.close()
-        if self.running == True:
-            self.change_state()
-        #self.thread.join()
-        Tk().quit()
+        """QUIT button and window X"""
+        if self.running:
+            self.closing = True # finish() closes the window when the generator is off
+            self.stop()
+        else:
+            self.close()
+
+    def close(self):
+        self.close_serial()
+        self.window.destroy()
 
     def change_state(self):
-        #while (self.avoid_exit):
-        #    self.fig.canvas.draw_idle()
-            #self.fig.canvas.draw()
+        if self.running: self.stop()
+        else: self.start()
 
-        if self.running == True:
-            if not SIM and self.chk_SIGGEN_var.get() == 1:
-                if DEBUG: print("Turning off SIGGEN")
-                self.send_cmd(':OUTP OFF') #;turn off source
-                time.sleep(2)
-            self.running = False
-            self.but_start['text'] = "START"
-            self.etr_harm_qty.config(state= "normal")
-            self.chk_SIGGEN.config(state = 'normal')
-            self.chk_power.config(state = 'normal')
-            self.rad_thd.config(state = 'normal')
-            self.rad_thdn.config(state = 'normal')
-            self.rad_sinad.config(state = 'normal')
-            self.cmb_SIGGEN_freq.config(state = 'readonly')
-            self.etr_SIGGEN_amp.config(state = 'normal')
-            self.etr_harm_qty.focus_set()
-            #self.cmb_impedance.place(state = 'readonly')
+    def stop(self):
+        self.stop_event.set()
+        # START is not available until the thread ends, so there is never more than one
+        self.but_start.config(state = 'disabled')
+        self.str_harm_details.set("stopping...")
 
+    def start(self):
+        params = self.read_params()
+        if params is None: return
+        if not SIM and not self.start_serial(): return
+
+        self.running = True
+        self.but_start['text'] = "STOP "
+        self.etr_harm_qty.config(state = 'disabled')
+        self.chk_SIGGEN.config(state = 'disabled')
+        self.chk_power.config(state = 'disabled')
+        self.rad_thd.config(state = 'disabled')
+        self.rad_thdn.config(state = 'disabled')
+        self.rad_sinad.config(state = 'disabled')
+        self.cmb_SIGGEN_freq.config(state = 'disabled')
+        self.etr_SIGGEN_amp.config(state = 'disabled')
+        self.cmb_SIGGEN_unit.config(state = 'disabled')
+        self.cmb_fftsize.config(state = 'disabled')
+        self.show_bins()
+        self.str_harm_details.set("measuring... each FFT takes several seconds")
+
+        self.worker_error = None
+        self.siggen_maybe_on = False
+        self.results = queue.Queue()
+        self.cmd_queue = queue.Queue()
+        self.stop_event.clear()
+        self.worker = threading.Thread(target=self.measure_loop, args=(params,), daemon=True)
+        self.worker.start()
+        self.poll()
+
+    def finish(self):
+        """The thread has ended, because of STOP, QUIT or an error"""
+        self.running = False
+        self.but_start.config(text = "START", state = 'normal')
+        self.etr_harm_qty.config(state = 'normal' if self.harm_is_used() else 'disabled')
+        self.chk_SIGGEN.config(state = 'normal')
+        self.chk_power.config(state = 'normal')
+        self.rad_thd.config(state = 'normal')
+        self.rad_thdn.config(state = 'normal')
+        self.rad_sinad.config(state = 'normal')
+        self.cmb_SIGGEN_freq.config(state = 'readonly')
+        self.etr_SIGGEN_amp.config(state = 'normal')
+        self.cmb_SIGGEN_unit.config(state = 'readonly')
+        self.cmb_fftsize.config(state = 'readonly')
+        self.str_harm_details.set("")
+
+        if self.worker_error or self.siggen_maybe_on:
+            self.close_serial() # next START connects again
+        elif not self.closing:
+            self.chk_display_click() # in case VFD display was changed while stopping
+        if self.siggen_maybe_on:
+            messagebox.showwarning("SIG-GEN", "The generator could not be turned off and may still be ON.\n\n"
+                                   "Turn it off on the meter before touching the amplifier.")
+        if self.worker_error and not self.closing:
+            messagebox.showerror(*self.worker_error)
+        if self.closing: self.close()
+
+    def poll(self):
+        """Runs every POLL_TIME ms while measuring. Only redraws if there is something new"""
+        finished = not self.worker.is_alive() # check before emptying the queue, so nothing is lost
+        try:
+            while not self.results.empty(): self.show_result(*self.results.get())
+        except Exception:
+            traceback.print_exc() # an error when drawing must not prevent STOP and QUIT from working
+        if finished: self.finish()
+        else: self.window.after(POLL_TIME, self.poll)
+
+    def show_result(self, kind, data):
+        if kind == 'thd':
+            self.str_hz.set(data['hz'])
+            self.fundamental_vrms = data['vrms']
+            self.str_vac.set(self.to_text(data['vrms']))
+            self.str_perc.set(data['perc'])
+            self.str_dB.set(data['dB'])
+            self.update_power()
         else:
-            self.measure_vca()
-            self.enable_siggen()
-            self.measure_thd() #and get fft bins
-            self.running = True
-            if (not self.plot_packed): self.plot()
-            self.but_start['text'] = "STOP "
-            self.etr_harm_qty.config(state = 'disabled')
-            self.chk_SIGGEN.config(state = 'disabled')
-            self.chk_power.config(state = 'disabled')
-            self.rad_thd.config(state = 'disabled')
-            self.cmb_SIGGEN_freq.config(state = 'disabled')
-            self.etr_SIGGEN_amp.config(state = 'disabled')
-            self.rad_thdn.config(state = 'disabled')
-            self.rad_sinad.config(state = 'disabled')
-            #self.cmb_impedance.place(state = 'disabled')
-            self.replot_thread()
-            self.measure_thread()
+            self.x1, self.y1 = data
+            self.str_bins.set("%d bins" % len(self.x1))
+            if not self.plot_packed: self.plot()
+            self.replot()
+
+    #### measuring thread. It must never touch the window
+    def measure_loop(self, p):
+        try:
+            self.abortable = True
+            self.enable_siggen(p)
+            while not self.stop_event.is_set():
+                while not self.cmd_queue.empty(): self.send_cmd(self.cmd_queue.get())
+                self.measure_thd(p)
+        except Stopped:
+            pass
+        except KeithleyTimeout as e:
+            self.worker_error = ("No answer from the meter", "The meter stopped answering.\n\n%s" % e)
+        except (serial.SerialException, OSError) as e:
+            self.worker_error = ("Serial port error", "Connection lost. Was the adapter unplugged?\n\n%s" % e)
+        except (ValueError, TypeError) as e:
+            self.worker_error = ("Invalid answer", "The meter sent something unexpected.\n\n%s" % e)
+        except:
+            self.worker_error = ("Unexpected error", "%s: %s" % sys.exc_info()[:2])
+            traceback.print_exc()
+        finally:
+            self.abortable = False
+            if not SIM: self.release_meter(p)
+
+    def release_meter(self, p):
+        """Interrupt whatever the meter is doing and turn the generator off"""
+        try:
+            self.ser.write(b'\x18') # ^X: clears any pending operation and output (user's manual, RS-232)
+            self.ser.flush()
+            # wait until it stops sending. If it ignored ^X, until the end of the FFT
+            limit = time.monotonic() + TIMEOUT_BINS
+            while self.ser.read(256) and time.monotonic() < limit: pass
+            self.send_cmd(':ABOR')
+            if p['siggen']: self.send_cmd(':OUTP OFF') #;turn off source
+            self.send_cmd('*OPC?', TIMEOUT_CONNECT) # an answer means that the previous commands were processed
+        except (KeithleyTimeout, serial.SerialException, OSError, ValueError):
+            self.siggen_maybe_on = p['siggen']
 
     def plot(self):
-        self.fig, ax = plt.subplots(figsize=(13, 7))
-        #self.fig.tight_layout()
-        plt.rcParams['toolbar'] = 'None'
-        self.fig.set_facecolor(self.window['bg'])
+        self.fig = Figure(figsize=(13 * SCALE, 7 * SCALE))
+        ax = self.fig.add_subplot(111)
+        # on Windows the color is a system name (SystemButtonFace) that matplotlib does not know
+        self.fig.set_facecolor([c / 65535 for c in self.window.winfo_rgb(self.window['bg'])])
         ax.tick_params(labeltop=False, labelright=True,  labelsize=14)
         ax.set(xscale="log")
         ax.set_facecolor('xkcd:black')
@@ -675,268 +1059,135 @@ class mclass:
         ax.tick_params(axis='y', which='minor', length=6, width='1', left='true', right='true')
         ax.set_ylim([int(self.str_ybottom.get()), 0])
 
-        #self.plotdata = ax.semilogx(self.x1, self.y1, '-', color='limegreen')
-        #ax.semilogx(self.x1, self.y1, '-', color='tab:blue')
-        ax.semilogx(self.x1, self.y1, '-', color='dodgerblue')
+        # these are created once and then only updated
+        self.plotline, = ax.semilogx(self.x1, self.y1, '-', color='dodgerblue')
+        self.plotpeaks, = ax.plot([], [], "P", color='cyan')
+        self.vline = ax.axvline(x=20, color='red', ls=':', lw=2, visible=False)
+        self.annotate = ax.annotate("", xy=(20, 0), color='cyan', fontsize=12, visible=False)
 
         # this set xticks have to be after semilogx
         ax.set_xticks([20,50,100,200,500,1000,2000,5000,10000,20000], ["20", "50", "100", "200", "500", "1K", "2K", "5K", "10K", "20K"])
-        self.plotline = ax.lines[len(ax.lines)-1]
-        self.peaks_indexes, peak_dict = find_peaks(self.y1, height=(None, None), prominence=5)
+        ax.yaxis.set_minor_locator(AutoMinorLocator(2))
         self.plot_packed = 1
 
-        canvas = FigureCanvasTkAgg(self.fig, master=self.window)
-        canvas.get_tk_widget().place(relx=.65, rely=.46, anchor="c")
-        canvas.mpl_connect('scroll_event', self.mousewheel_move)
-        canvas.mpl_connect('motion_notify_event', self.print_details)
+        self.canvas = FigureCanvasTkAgg(self.fig, master=self.window)
+        self.canvas.get_tk_widget().place(relx=.65, rely=.46, anchor="c")
+        self.canvas.mpl_connect('scroll_event', self.mousewheel_move)
+        self.canvas.mpl_connect('motion_notify_event', self.print_details)
+        self.canvas.mpl_connect('button_press_event', self.button_press_callback)
+        self.canvas.mpl_connect('button_release_event', self.button_release_callback)
+        self.fig.tight_layout()
 
-        canvas.mpl_connect('button_press_event', self.button_press_callback)
-        canvas.mpl_connect('button_release_event', self.button_release_callback)
+    def find_visible_peaks(self):
+        """Positions in x1 of the 10 highest peaks of the visible part"""
+        left, right = self.fig.axes[0].get_xlim()
+        l_index = self.x1.index(self.find_nearest(self.x1, left))
+        r_index = self.x1.index(self.find_nearest(self.x1, right))
+        peaks, peak_dict = find_peaks(self.y1[l_index:r_index+1], height=(None, None), prominence=5)
+        highest = np.argsort(peak_dict['peak_heights'])[::-1][:10]
+        return [int(i) + l_index for i in sorted(peaks[highest])]
 
-        canvas.draw()
-        canvas.flush_events()
-        #canvas.draw_idle()
-        #do not use:
-        #canvas.start_event_loop(0.05)
-
-        #ax.figure.canvas.draw()
-        #ax.figure.canvas.start_event_loop(0.05)
-        #ax.figure.canvas.draw()
-        #ax.figure.canvas.flush_events()
-        return
-
-    def replot(self):
-        ax = self.fig.get_axes()[0]
-        try:
-            if self.on_mouse_routine == 0: self.fig.tight_layout()
-        except:
-             #print("error 2 tight layout")
-             pass
-
-        #remove first line from graph instead of clearing
-        #ax.lines[0].remove()
-        if self.plotline is not None:
-            try:
-                ax.lines[ax.lines.index(self.plotline)].remove()
-            except:
-                print("error 3 replot_")
-                print(ax.lines.index(self.plotline))
-                pass
-
-        #plot peak points
+    def set_xticks(self, ax):
+        """Usual frequencies. If less than 3 are visible, the limits are added"""
         left, right = ax.get_xlim()
-        l_nearest = self.find_nearest(self.x1, value=left)
-        r_nearest = self.find_nearest(self.x1, value=right)
-        l_index = self.x1.index(l_nearest)
-        r_index = self.x1.index(r_nearest)
-        self.peaks_indexes, peak_dict = find_peaks(self.y1[l_index:r_index+1], height=(None, None), prominence=5)
+        ticks = [f for f in (20,50,100,200,500,1000,2000,5000,10000,20000) if left <= f <= right]
+        if len(ticks) < 3: ticks = sorted(set(ticks + [left, right]))
+        ax.set_xticks(ticks, ['%gK' % (f / 1000) if f >= 1000 else '%g' % f for f in ticks])
+        ax.xaxis.set_minor_formatter(NullFormatter())
 
-        #self.peaks_indexes, peak_dict = find_peaks(self.y1, height=(None, None))
-        #prom = peak_dict['prominences']
-        peak_heights = peak_dict['peak_heights']
-
-        #tenmax = nlargest(10, prom)
-        tenmax = nlargest(10, peak_heights)
-
-        if tenmax != None:
-            self.peaks_indexes = np.take(self.peaks_indexes, np.where(np.isin(peak_heights, tenmax))[0])
-
-            # remove current peak annotation
-            if self.annotate is not None:
-                self.annotate.remove()
-                self.annotate = None
-
-            if len(self.peaks_indexes) > 0:
-                if self.plotpeaks is not None:
-                    for p in self.plotpeaks:
-                        p.remove()
-                self.plotpeaks = ax.plot( operator.itemgetter(*self.peaks_indexes.tolist())(self.x1[l_index:r_index+1]),
-                                          operator.itemgetter(*self.peaks_indexes.tolist())(self.y1[l_index:r_index+1]) , "P", color='cyan');
-
-                if self.current_peak is not None and self.y1[self.x1.index(self.current_peak)] != 0:
-                    # plot current peak annotation
-                    self.annotate = ax.annotate("%s, %s" % ( str(self.current_peak), format(self.y1[self.x1.index(self.current_peak)], '.2f')),
-                            xy = (self.current_peak, self.y1[self.x1.index(self.current_peak)]),
-                            xytext = (self.current_peak, self.y1[self.x1.index(self.current_peak)]+5), color='cyan', fontsize=12)
-
-
-        #redraw FFT curve
-        left, right = ax.get_xlim()
-        #FIXME?
-        #ax.clear()
-
-        #ax.semilogx(self.x1, self.y1, '-', color='limegreen')
-        #ax.semilogx(self.x1, self.y1, '-', color='tab:blue')
-        ax.semilogx(self.x1, self.y1, '-', color='dodgerblue')
-        ax.set_xticks([20,50,100,200,500,1000,2000,5000,10000,20000], ["20", "50", "100", "200", "500", "1K", "2K", "5K", "10K", "20K"])
-        ax.set_xlim([left, right])
-        self.plotline = ax.lines[len(ax.lines)-1]
-        ax.grid(which="both", axis='both', color='slategray', linestyle='--', linewidth=0.7)
-        # la escala del eje Y cada 0.5 entre 0 y 5
-        #ax.yaxis.set_ticks(np.arange(int(self.str_ybottom.get()), 0, 10), fontsize=20)
-        ax.yaxis.set_ticks(np.arange(int(self.str_ybottom.get()), 0, 10))
-        ax.tick_params(labeltop=False, labelright=True,  labelsize=14)
-        ax.set_ylim([int(self.str_ybottom.get()), 0])
+    def replot(self, event=None):
+        """Update the plot with the current data and limits"""
+        if not self.plot_packed: return
+        if float(self.str_startfreq.get()) >= float(self.str_stopfreq.get()):
+            # possible after zooming: the limit just chosen stays, and the other one goes to its end
+            if event is not None and event.widget is self.cmb_stopfreq: self.str_startfreq.set(20)
+            else: self.str_stopfreq.set(20000)
+        ax = self.fig.axes[0]
+        bottom = int(self.str_ybottom.get())
+        ax.yaxis.set_ticks(np.arange(bottom, 0, 10))
+        ax.set_ylim([bottom, 0])
         ax.set_xlim([float(self.str_startfreq.get()), float(self.str_stopfreq.get())])
-        ax.yaxis.set_minor_locator(AutoMinorLocator(2))
+        self.set_xticks(ax)
+        self.plotline.set_data(self.x1, self.y1)
+        self.peaks_indexes = self.find_visible_peaks()
+        self.plotpeaks.set_data([self.x1[i] for i in self.peaks_indexes], [self.y1[i] for i in self.peaks_indexes])
+        self.mark_peak()
+        self.canvas.draw_idle()
 
-        try:
-            if self.on_mouse_routine == 0 and ax != None:
-                ax.figure.canvas.draw()
-        except:
-            print("error 2 replot redrawing")
-            pass
+    def mark_peak(self):
+        """Vertical line and text on the peak closest to the cursor"""
+        x = self.current_peak
+        found = x is not None and x in self.x1
+        self.vline.set_visible(found)
+        self.annotate.set_visible(False)
+        if not found: return
+        self.vline.set_xdata([x, x])
+        y = self.y1[self.x1.index(x)]
+        if y != 0: # there is no room over the highest peak
+            self.annotate.set_text("%s, %s" % (x, format(y, '.2f')))
+            self.annotate.set_position((x, y + 5))
+            self.annotate.set_visible(True)
 
     def export(self):
         if not len(self.x1):
             messagebox.showerror("Export error", "No data to export")
         else:
             dict = {'bin': self.x1,'dB': self.y1}
-            pd.DataFrame(dict).to_csv('fft.csv', index=False)
-            messagebox.showinfo("Export", "Export completed - %s" % 'fft.csv')
-
-    def _measure_thread(self):
-        while self.running:
-            if DEBUG: print("calculate power");
-            self.measure_vca()
-            if DEBUG: print("remeasuring THD");
-            self.measure_thd() #and get fft bins
-
-    def _replot_thread(self):
-        if DEBUG: print("THD replot thread running");
-
-        while self.running:
-            if DEBUG: print("re plotting")
-
-            if SIM:
-                 #time.sleep(UPDATE_INTERVAL)
-                 self.y1[2]-= 2
-                 if self.y1[2] <= -90: self.y1[2]-= -75
-
-            self.replot()
-
-        if DEBUG: print("END running THD replot thread");
-
+            try:
+                pd.DataFrame(dict).to_csv('fft.csv', index=False)
+            except OSError as e:
+                messagebox.showerror("Export error", "Could not write fft.csv. Is it open in another program?\n\n%s" % e)
+            else:
+                messagebox.showinfo("Export", "Export completed - %s" % 'fft.csv')
 
     def find_nearest(self, array, value):
         array = np.asarray(array)
         idx = (np.abs(array - value)).argmin()
         return array[idx]
 
-    def replot_thread(self):
-        self.thread = threading.Thread(target=self._replot_thread)
-        self.thread.start()
-
-    def measure_thread(self):
-        self.mthread = threading.Thread(target=self._measure_thread)
-        self.mthread.start()
-
     def button_press_callback(self, event):
-        self.leftb=1
-        self.xinit_pos=event.xdata
-        #print(event)
+        if event.button == 1 and event.inaxes is not None:
+            self.drag = (event.x, float(self.str_startfreq.get()), float(self.str_stopfreq.get()))
 
     def button_release_callback(self, event):
-        self.leftb=0
-        self.xinit_pos=0
-        #print(event)
+        self.drag = None
+
+    def drag_limits(self, event):
+        """Button held, as if stretching the plot: to the right the highest frequencies go out of view
+        (lower Xmax), to the left the lowest ones do (higher Xmin). The limit moves the same distance
+        as the mouse. It is calculated from where the button was pressed, so going back undoes it"""
+        xinit, left, right = self.drag
+        width = self.fig.axes[0].bbox.width
+        factor = (right / left) ** ((event.x - xinit) / width) # because the scale is logarithmic
+        new_left, new_right = left, right
+        # at least a 1.5 ratio between both limits. Rounded to the width of a bin
+        if factor > 1: new_right = min(right, -(-max(right / factor, left * 1.5) // BIN_WIDTH) * BIN_WIDTH)
+        if factor < 1: new_left = max(left, min(left / factor, right / 1.5) // BIN_WIDTH * BIN_WIDTH)
+        self.str_startfreq.set('%g' % new_left)
+        self.str_stopfreq.set('%g' % new_right)
+        self.replot()
 
     def print_details(self, event):
         if not len(self.x1): return
-        if self.but_start['text'] == "ABORT": return
-        ax = self.fig.get_axes()[0]
-
-        #mouse left button pressed. changing left and right limits
-        if self.leftb == 1:
-            freq_list = list()
-            for d in range(1, 5, 1):
-                for x in range(2, 11, 1):
-                    freq_list.append(x * (10 ** d))
-                    if d == 4 and x == 2: break
-
-            self.xcurr_pos = event.xdata
-            if self.xinit_pos == None or self.xcurr_pos == None: return
-            #print(self.xinit_pos)
-            #print(self.xcurr_pos)
-            left, right = ax.get_xlim()
-
-            #muevo para la derecha. disminuye derecha e izq
-            if (self.xcurr_pos >= self.xinit_pos):
-                span=self.xcurr_pos - self.xinit_pos
-                #print("der")
-                new_right = right-span
-                if new_right > 20000: new_right = 20000
-                if right != new_right and left != new_right:
-                    ax.set_xlim(right=new_right)
-                    self.str_stopfreq.set(new_right)
-
-            #muevo para la izq. aumento el de la derecha e izq.
-            else:
-                span=self.xinit_pos - self.xcurr_pos
-                #print("izq")
-                new_left = left+span
-                if new_left < 20: new_left = 20
-                if left != new_left and new_left != right:
-                    ax.set_xlim(left=new_left)
-                    self.str_startfreq.set(new_left)
-
+        if self.drag:
+            self.drag_limits(event)
             return
+        if event.inaxes is None: return
+        # closest value to the cursor
+        xval = min(self.x1, key=lambda x: abs(x-event.xdata))
+        y = self.y1[self.x1.index(xval)]
+        text = "cursor: " + str(xval).rjust(6, " ") + " Hz" + ', ' + str('{0:.2f}'.format(y)).ljust(4, " ") + " dB"
 
-        self.on_mouse_routine = 1
-        if event.inaxes is not None:
-            #show coordinates of cursor
-            #x = event.xdata
-            #y = format(event.ydata, '.2f')
-
-            #keep track of 4 closest x values around cursor
-            closest = nsmallest(4, self.x1, key=lambda x: abs(x-event.xdata))
-            #if DEBUG: print("input freq: " , self.str_SIGGEN_freq.get())
-
-            # the closest 1
-            #xval = min(self.x1, key=lambda xval:abs(xval-event.xdata))
-            xval = closest[0]
-            x_pos = self.x1.index(xval)
-            y = self.y1[x_pos]
-
-            self.str_harm_details.set("cursor: " + str(xval).rjust(6, " ") + " Hz" + ', '
-                                      + str('{0:.2f}'.format(y)).ljust(4, " ") + " dB")
-
-            # draw line over closest peak around cursor
-            left, right = ax.get_xlim()
-            l_nearest = self.find_nearest(self.x1, value=left)
-            r_nearest = self.find_nearest(self.x1, value=right)
-            l_index = self.x1.index(l_nearest)
-            r_index = self.x1.index(r_nearest)
-            self.peaks_indexes, peak_dict = find_peaks(self.y1[l_index:r_index+1], height=(None, None), prominence=5)
-            peak_heights = peak_dict['peak_heights']
-            tenmax = nlargest(10, peak_heights)
-            if tenmax != None: self.peaks_indexes = np.take(self.peaks_indexes, np.where(np.isin(peak_heights, tenmax))[0])
-            if len(self.peaks_indexes.tolist())>1:
-                peaksx = operator.itemgetter( *self.peaks_indexes.tolist())( self.x1[l_index:r_index+1])
-                xpeak = min(peaksx, key=lambda xval:abs(xval-event.xdata))
-
-                #remove current peaks line in graph
-                if self.vline is not None: self.vline.remove()
-
-                #plot the vertical line over peak
-                #TODO move this to replot?
-                self.vline = ax.axvline(x=xpeak, color='red', ls=':', lw=2)
-
-                new_data = "\n%s %s Hz, %s dB" % ("peak:".ljust(7, " "), str(xpeak).rjust(6, " "), str('{0:.2f}'.format(self.y1[self.x1.index(xpeak)])).rjust(6, " "))
-                self.str_harm_details.set(self.str_harm_details.get() + new_data)
-
-                self.current_peak = xpeak
-
-            #window.after(500, self.fig.canvas.draw())
-            #ax.figure.canvas.draw()
-            #fig = plt.figure()
-            #fig.canvas.flush_events()
-            #plt.pause(0.000000000001)
-            #self.fig.canvas.draw()
-            self.on_mouse_routine = 0
+        # closest peak to the cursor
+        if self.peaks_indexes:
+            peak = min(self.peaks_indexes, key=lambda i: abs(self.x1[i]-event.xdata))
+            self.current_peak = self.x1[peak]
+            text += "\n%s %s Hz, %s dB" % ("peak:".ljust(7, " "), str(self.x1[peak]).rjust(6, " "), str('{0:.2f}'.format(self.y1[peak])).rjust(6, " "))
+            self.mark_peak()
+            self.canvas.draw_idle()
+        self.str_harm_details.set(text)
 
     def mousewheel_move(self, event):
-        self.on_mouse_routine = 1
         freq_list = list()
         for d in range(1, 5, 1):
             for x in range(2, 11, 1):
@@ -967,25 +1218,20 @@ class mclass:
         #xcursor = event.x
         #print("\n\nleft:%d, xcursor:%d, width:%d, forth: %d, pos:%d" % (left, xcursor, width, forth, position))
 
+        # at the end of the list that side stays where it is, and the other one can still move
         if event.button == "up":
-            if le < len(freq_list): new_left = freq_list[le+1]
-            if ri+1 > 0: new_right = freq_list[ri-1]
+            new_left = freq_list[min(le+1, len(freq_list)-1)]
+            new_right = freq_list[max(ri-1, 0)]
 
         if event.button == "down":
-            if le > 0: new_left = freq_list[le-1]
-            if ri+1 < len(freq_list): new_right = freq_list[ri+1]
+            new_left = freq_list[max(le-1, 0)]
+            new_right = freq_list[min(ri+1, len(freq_list)-1)]
 
-        if new_left > new_right:
-            print("cannot zoom no longer")
-            return
+        if new_left >= new_right: return # cannot zoom any longer
 
-        if left != new_left and right != new_right and new_left != new_right:
-            ax.set_xlim(left=new_left)
-            self.str_startfreq.set(new_left)
-        if left != new_left and right != new_right and new_left != new_right:
-            ax.set_xlim(right=new_right)
-            self.str_stopfreq.set(new_right)
-        self.on_mouse_routine = 0
+        self.str_startfreq.set(new_left)
+        self.str_stopfreq.set(new_right)
+        self.replot()
 
     def hann(self, total_data):
         hann_array = np.zeros(total_data)
@@ -1003,7 +1249,109 @@ class mclass:
 
 
 window = Tk()
+setup_window(window)
 start = mclass(window)
-start.measure_thread()
-start.replot_thread()
+window.protocol("WM_DELETE_WINDOW", start.quit) # closing with the X does the same as QUIT
 window.mainloop()
+
+
+# CHANGES - 2026-12-18 (to run on Windows)
+# - ValueError "Invalid RGBA argument: 'SystemButtonFace'": the window color is now converted to
+#   RGB before giving it to matplotlib.
+# - Serial port according to the system: PORT_LINUX or PORT_WINDOWS.
+# - If the port can not be opened, the cause and the ports found are printed on the terminal.
+# - On Windows the window opens maximized. If the screen is too small for the original layout,
+#   positions, fonts and plot are reduced in the same proportion (setup_window and px).
+#   On Linux the layout does not change.
+#
+# CHANGES - 2026-12-18 (SIG-GEN)
+# - "Use internal SIG-GEN" is now "Use internal SIG-GEN (CH1)".
+# - The amplitude can be entered in Vrms or Vpp. The meter always receives Vrms: Vrms = Vpp / 2.828,
+#   valid for a sine wave. Changing the unit converts the value, so the real amplitude stays the same.
+# - The amplitude is checked when clicking START: only numbers from 0 to 2 Vrms (5.657 Vpp) are
+#   accepted (MAX_SIGGEN_AMP). Comma and point are both valid as decimal separator.
+#
+# CHANGES - 2026-12-18 (start, stop and exit)
+# - Default amplitude of the generator: 0.1 Vrms. Before it was 1 Vrms.
+# - One thread (measure_loop) does all the measuring and is the only one that uses the port while
+#   running. It passes the results through a queue, and the window (poll) shows them.
+#   The drawing thread no longer exists.
+# - START no longer freezes the window during the first measurement.
+# - STOP interrupts the measurement in progress: ^X clears the output of the meter, and then the
+#   generator is turned off. Incomplete data is discarded.
+# - STOP and START in a row: START is disabled until the previous thread ends, so there can not be
+#   two measurements at the same time.
+# - QUIT and the window X stop the measurement, turn off the generator, turn the VFD display back on,
+#   and only then close the port and the window.
+# - The generator is also turned off after any error. If that can not be confirmed, there is a warning.
+# - The quantity of harmonics must be from 2 to 64. It is checked before sending anything to the meter.
+# - If the meter does not answer there is an error message: after 5 seconds when connecting, 15 when
+#   measuring and 30 when waiting for the FFT (TIMEOUT_CONNECT, TIMEOUT and TIMEOUT_BINS).
+# - Connection errors are shown in a window with the probable cause. START connects again.
+# - The plot only redraws with new data or when the user changes something. Before, it redrew all the
+#   time and used a whole processor core.
+# - The plot stopped updating when the mouse left the axes or the zoom reached its limit.
+# - Zooming out with the wheel was blocked when only one side had reached its limit.
+# - Y axis bottom, start and stop freq. now also work after STOP.
+# - The power shown belongs to the last measurement. Before, it was one measurement late.
+# - The figure is created with Figure instead of pyplot, which opened a second hidden window.
+# - The limits of the zoom, and the cursor and peak marks, are updated on the same plot instead of
+#   adding and removing lines each time.
+# - Code that was no longer used in these parts was removed.
+#
+# CHANGES - 2026-12-18 (frequencies and help)
+# - 2000 and 5000 Hz added to the SIG-GEN frequencies. Both read the 1023 bins, up to 20460 Hz.
+# - Help icon (?): explains the parameters, what the meter measures and returns, what the program
+#   calculates, how the FFT and the plot are made, and why there is no Hann or Hamming window.
+#
+# CHANGES - 2026-12-18 (THD in dB and Harm. Qty)
+# - THD and THDN in dB are calculated from the reading in %: dB = 20 * log10(% / 100). Before, they came
+#   from a second reading and did not match exactly. Each cycle now has one measurement less.
+#   SINAD only exists in dB, so it is read straight from the meter.
+# - Harm. Qty is disabled with THDN and SINAD, where it has no effect, and it is not sent to the meter.
+#
+# CHANGES - 2026-12-18 (bins, mouse and checks)
+# - From this revision on, the FFT goes from 750 to 1023 bins with a 1 kHz signal: from 15000 to 20460 Hz.
+#   The same quantity is now used for every frequency. The old table, BINS_BY_INPUT_FRQ, had the
+#   quantities of the automatic mode, with wider bins, but the program always uses 20 Hz bins.
+# - "FFT size" combo: Complete (default) or Quick, which reads fewer bins and takes less time.
+# - The quantity of bins is shown next to that combo.
+# - With an external generator, Quick uses the frequency measured by the meter. Before, the quantity
+#   of bins depended on the last SIG-GEN frequency selected, even if it was not in use.
+# - Click, hold and drag over the plot: to the right lowers the upper limit of the X axis, to the left
+#   raises the lower one. The limit now moves the same distance as the mouse (before, it moved faster),
+#   and going back before releasing the button undoes it.
+# - If less than 3 of the usual frequencies are visible on the X axis, its limits are labeled too.
+# - START also checks that the SIG-GEN frequency and the impedance (4, 8 or 16 ohms) are valid.
+# - 2 ohms removed from the dummy load impedance list.
+# - VFD display checkbox verified: when connecting, stopped and while measuring.
+# - These three points were removed from the TODO list at the top, because they are done.
+# - Fixed: choosing a stop freq. lower than the start freq. (possible after zooming) inverted the X axis.
+# - Fixed: EXPORT failed without any message if fft.csv was open in another program.
+# - Fixed: if the meter had no valid value it was shown as a huge number, also in the power. Now it
+#   shows OVERFLOW.
+# - Fixed: a change of VFD display could be lost if STOP was clicked at the same time.
+# - Fixed: an error when drawing could have prevented STOP and QUIT from working.
+# - Simulation: a new FFT every 0.1 seconds (UPDATE_INTERVAL). One of today's revisions had left it in
+#   1 second and the plot looked slow. It does not affect the real meter.
+# - The simulation has 1023 bins. The last 273 are made up noise, because the test file has 750.
+#
+# FFT BINS READ WITH EACH FREQUENCY. Every bin is 20 Hz wide, so the last one is at bins x 20 Hz.
+#    Frequency    Before              Quick               Complete
+#       20 Hz    1023, 20460 Hz       260,  5200 Hz      1023, 20460 Hz
+#       40 Hz    1023, 20460 Hz       260,  5200 Hz      1023, 20460 Hz
+#       60 Hz     833, 16660 Hz       260,  5200 Hz      1023, 20460 Hz
+#       80 Hz    1023, 20460 Hz       260,  5200 Hz      1023, 20460 Hz
+#      100 Hz    1000, 20000 Hz       260,  5200 Hz      1023, 20460 Hz
+#      120 Hz     833, 16660 Hz       260,  5200 Hz      1023, 20460 Hz
+#      200 Hz    1000, 20000 Hz       260,  5200 Hz      1023, 20460 Hz
+#      500 Hz     900, 18000 Hz       260,  5200 Hz      1023, 20460 Hz
+#     1000 Hz     750, 15000 Hz       260,  5200 Hz      1023, 20460 Hz
+#     2000 Hz    not available        510, 10200 Hz      1023, 20460 Hz
+#     4500 Hz     733, 14660 Hz      1023, 20460 Hz      1023, 20460 Hz
+#     5000 Hz    not available       1023, 20460 Hz      1023, 20460 Hz
+#    10000 Hz     735, 14700 Hz      1023, 20460 Hz      1023, 20460 Hz
+#    20000 Hz     732, 14640 Hz      1023, 20460 Hz      1023, 20460 Hz
+#
+# PENDING
+# - Not tested yet with the real meter, only with a simulated one.
