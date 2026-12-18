@@ -141,7 +141,8 @@ PARAMETERS
   Vpp, with a maximum of 2 Vrms (5.657 Vpp). Start low with an amplifier.
 - FFT size: Complete reads the 1023 bins, up to 20460 Hz. Quick reads only
   the first ones, up to the 5th harmonic and never less than 5 kHz, so each
-  cycle is shorter. The quantity of bins is shown next to it.
+  cycle is shorter. It can be changed while measuring, and is used from the
+  next FFT. The quantity of bins of the plot is shown next to it.
 - Y axis bottom, start freq., stop freq.: only change the view. They do
   not change the measurement.
 - Calculate power, dummy load impedance: see below.
@@ -307,7 +308,7 @@ class mclass:
         self.etr_harm_qty = Entry(window, textvariable=self.str_harm_qty, font=('Courier New', 18), width=4)
         self.etr_harm_qty.place(x = px(245), y = px(200))
 
-        self.siggenFrame = LabelFrame(window, text="", height=px(210), width=px(520), background=self.window['bg'])
+        self.siggenFrame = LabelFrame(window, text="", height=px(210), width=px(550), background=self.window['bg'])
         self.siggenFrame.place(x = px(30), y = px(270))
         self.lbl_SIGGEN = Label(self.siggenFrame, text="Use internal SIG-GEN (CH1)", font=('Courier New', 18), wraplength=px(200), justify='left', background=self.window['bg'])
         self.lbl_SIGGEN.place(x = px(10), y = px(10))
@@ -337,7 +338,7 @@ class mclass:
         self.cmb_SIGGEN_unit.bind('<<ComboboxSelected>>', self.change_SIGGEN_unit)
         self.internal_SIGGEN_click(show_bins=False) # FFT size does not exist yet
 
-        self.powerFrame = LabelFrame(window, text="", height=px(180), width=px(520), background=self.window['bg'])
+        self.powerFrame = LabelFrame(window, text="", height=px(180), width=px(550), background=self.window['bg'])
         self.powerFrame.place(x = px(30), y = px(840))
         self.lbl_power = Label(self.powerFrame, text="Calculate power", font=('Courier New', 18), wraplength=px(150), justify='left', background=self.window['bg'])
         self.lbl_power.place(x = px(10), y = px(10))
@@ -384,11 +385,11 @@ class mclass:
         self.str_fftsize.set(DEFAULT_FFT_SIZE)
         self.cmb_fftsize = ttk.Combobox(window, values=['Quick', 'Complete'], textvariable=self.str_fftsize, font=('Courier New', 18), width=9)
         self.cmb_fftsize['state'] = 'readonly'
-        self.cmb_fftsize.bind('<<ComboboxSelected>>', self.show_bins)
+        self.cmb_fftsize.bind('<<ComboboxSelected>>', self.change_fftsize)
         self.cmb_fftsize.place(x = px(245), y = px(660))
         self.str_bins = StringVar()
         self.lbl_bins = Label(window, textvariable=self.str_bins, font=('Courier New', 18), foreground='blue', background=self.window['bg'])
-        self.lbl_bins.place(x = px(405), y = px(660))
+        self.place_unit(self.lbl_bins, self.cmb_fftsize)
         self.show_bins()
 
         #y axis bottom value
@@ -398,7 +399,7 @@ class mclass:
         self.cmb_ybottom['state'] = 'readonly'
         self.cmb_ybottom.place(x = px(245), y = px(700))
         self.lbl_db2 = Label(window, text = "dB", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_db2.place(x = px(450), y = px(700))
+        self.place_unit(self.lbl_db2, self.cmb_ybottom)
         self.lbl_ybottom = Label(window, text="Y axis bottom", font=('Courier New', 18), wraplength=px(200), justify='left', background=self.window['bg'])
         self.lbl_ybottom.place(x = px(40), y = px(700))
 
@@ -409,7 +410,7 @@ class mclass:
         self.cmb_startfreq['state'] = 'readonly'
         self.cmb_startfreq.place(x = px(245), y = px(740))
         self.lbl_Hz2 = Label(window, text = "Hz", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_Hz2.place(x = px(450), y = px(740))
+        self.place_unit(self.lbl_Hz2, self.cmb_startfreq)
         self.lbl_ystartfreq = Label(window, text="start freq.", font=('Courier New', 18), wraplength=px(200), justify='left', background=self.window['bg'])
         self.lbl_ystartfreq.place(x = px(40), y = px(740))
 
@@ -420,7 +421,7 @@ class mclass:
         self.cmb_stopfreq['state'] = 'readonly'
         self.cmb_stopfreq.place(x = px(245), y = px(780))
         self.lbl_Hz3 = Label(window, text = "Hz", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_Hz3.place(x = px(450), y = px(780))
+        self.place_unit(self.lbl_Hz3, self.cmb_stopfreq)
         self.lbl_ystopfreq = Label(window, text="stop  freq.", font=('Courier New', 18), wraplength=px(200), justify='left', background=self.window['bg'])
         self.lbl_ystopfreq.place(x = px(40), y = px(780))
 
@@ -435,21 +436,20 @@ class mclass:
         self.etr_hz = Entry(window, textvariable=self.str_hz, font=('Courier New', 18), width=14, state=DISABLED)
         self.etr_hz.place(x = px(245), y = px(500))
         self.lbl_freq = Label(window, text = "Hz", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_freq.place(x = px(450), y = px(505))
+        self.place_unit(self.lbl_freq, self.etr_hz)
         self.lbl_vac = Label(window, text = "Vac rms", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_vac.place(x = px(450), y = px(545))
         self.str_vac = StringVar()
         self.etr_vac = Entry(window, textvariable=self.str_vac, font=('Courier New', 18), width=14, state=DISABLED)
         self.etr_vac.place(x = px(245), y = px(540))
+        self.place_unit(self.lbl_vac, self.etr_vac)
         self.str_measurement_type = StringVar()
 
         self.lbl_THD = Label(window, textvariable=self.str_measurement_type, font=('Courier New', 18), background=self.window['bg'])
         self.lbl_THD.place(x = px(40), y = px(600))
         self.etr_THD.place(x = px(245), y = px(580))
         self.lbl_db = Label(window, text = "dB", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_db.place(x = px(450), y = px(585))
+        self.place_unit(self.lbl_db, self.etr_THD)
         self.lbl_percentage = Label(window, text = "%", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_percentage.place(x = px(450), y = px(545))
         self.str_perc = StringVar()
         self.etr_perc_THD = Entry(window, textvariable=self.str_perc, font=('Courier New', 18), width=14, state=DISABLED)
         self.etr_perc_THD.place(x = px(245), y = px(620))
@@ -497,6 +497,11 @@ class mclass:
         self.etr_harm_qty.focus_set()
         #self.but_start.focus_set()
         #END UI
+
+    def place_unit(self, unit, field):
+        """Put a unit (Hz, dB...) to the right of its field, whatever the width of the field is"""
+        unit.place(in_=field, relx=1, x=px(8), rely=0.5, anchor='w')
+        unit.lift()
 
     def show_help(self, event=None):
         if self.help_window and self.help_window.winfo_exists():
@@ -848,7 +853,7 @@ class mclass:
         else:
             self.cmb_impedance['state'] = 'readonly'
             self.lbl_impedance.place(x = px(10), y = px(80))
-            self.lbl_ohms.place(x = px(280), y = px(80))
+            self.place_unit(self.lbl_ohms, self.cmb_impedance)
             self.cmb_impedance.place(x = px(215), y = px(80))
             self.update_power()
 
@@ -877,8 +882,8 @@ class mclass:
             self.etr_SIGGEN_amp.config(state = 'normal')
             self.lbl_SIGGEN_amp.place(x = px(10), y = px(140))
             self.etr_SIGGEN_amp.place(x = px(215), y = px(140))
-            self.lbl_SIGGEN_hz.place(x = px(420), y = px(80))
-            self.cmb_SIGGEN_unit.place(x = px(425), y = px(140))
+            self.place_unit(self.lbl_SIGGEN_hz, self.cmb_SIGGEN_freq)
+            self.place_unit(self.cmb_SIGGEN_unit, self.etr_SIGGEN_amp)
 
     def show_bins(self, event=None):
         """Quantity of bins of the next FFT. When it arrives, poll() shows the real quantity"""
@@ -886,6 +891,15 @@ class mclass:
             self.str_bins.set("") # depends on the frequency that the meter finds
         else:
             self.str_bins.set("%d bins" % bins_to_read(self.str_fftsize.get(), int(self.str_SIGGEN_freq.get())))
+
+    def change_fftsize(self, event=None):
+        """It can be changed while measuring. The thread reads it just before asking for the bins"""
+        if self.running:
+            # the quantity of bins shown is still the one of the current plot, until the next FFT arrives
+            self.params['size'] = self.str_fftsize.get()
+            self.str_harm_details.set("%s: from the next FFT" % self.str_fftsize.get())
+        else:
+            self.show_bins()
 
     def harm_is_used(self):
         return self.rad_values[int(self.rad_var.get())] == 'THD'
@@ -897,7 +911,7 @@ class mclass:
             self.lbl_percentage.place_forget()
             self.etr_perc_THD.place_forget()
         else:
-            self.lbl_percentage.place(x = px(450), y = px(625))
+            self.place_unit(self.lbl_percentage, self.etr_perc_THD)
             self.etr_perc_THD.place(x = px(245), y = px(620))
 
     def quit(self):
@@ -927,6 +941,7 @@ class mclass:
         if params is None: return
         if not SIM and not self.start_serial(): return
 
+        self.params = params
         self.running = True
         self.but_start['text'] = "STOP "
         self.etr_harm_qty.config(state = 'disabled')
@@ -938,7 +953,6 @@ class mclass:
         self.cmb_SIGGEN_freq.config(state = 'disabled')
         self.etr_SIGGEN_amp.config(state = 'disabled')
         self.cmb_SIGGEN_unit.config(state = 'disabled')
-        self.cmb_fftsize.config(state = 'disabled')
         self.show_bins()
         self.str_harm_details.set("measuring... each FFT takes several seconds")
 
@@ -964,7 +978,6 @@ class mclass:
         self.cmb_SIGGEN_freq.config(state = 'readonly')
         self.etr_SIGGEN_amp.config(state = 'normal')
         self.cmb_SIGGEN_unit.config(state = 'readonly')
-        self.cmb_fftsize.config(state = 'readonly')
         self.str_harm_details.set("")
 
         if self.worker_error or self.siggen_maybe_on:
@@ -1072,6 +1085,7 @@ class mclass:
 
         self.canvas = FigureCanvasTkAgg(self.fig, master=self.window)
         self.canvas.get_tk_widget().place(relx=.65, rely=.46, anchor="c")
+        Misc.lower(self.canvas.get_tk_widget()) # behind the units, its margin is empty
         self.canvas.mpl_connect('scroll_event', self.mousewheel_move)
         self.canvas.mpl_connect('motion_notify_event', self.print_details)
         self.canvas.mpl_connect('button_press_event', self.button_press_callback)
@@ -1315,12 +1329,15 @@ window.mainloop()
 #   The same quantity is now used for every frequency. The old table, BINS_BY_INPUT_FRQ, had the
 #   quantities of the automatic mode, with wider bins, but the program always uses 20 Hz bins.
 # - "FFT size" combo: Complete (default) or Quick, which reads fewer bins and takes less time.
+#   It can be changed while measuring: it is used from the next FFT.
 # - The quantity of bins is shown next to that combo.
 # - With an external generator, Quick uses the frequency measured by the meter. Before, the quantity
 #   of bins depended on the last SIG-GEN frequency selected, even if it was not in use.
 # - Click, hold and drag over the plot: to the right lowers the upper limit of the X axis, to the left
 #   raises the lower one. The limit now moves the same distance as the mouse (before, it moved faster),
 #   and going back before releasing the button undoes it.
+# - The units (Hz, Vac rms, dB, %, ohms) and the Vrms / Vpp combo were partly covered by the fields. They
+#   are now placed according to the real width of each field, which depends on the fonts of the system.
 # - If less than 3 of the usual frequencies are visible on the X axis, its limits are labeled too.
 # - START also checks that the SIG-GEN frequency and the impedance (4, 8 or 16 ohms) are valid.
 # - 2 ohms removed from the dummy load impedance list.
