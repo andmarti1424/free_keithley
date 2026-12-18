@@ -1250,6 +1250,7 @@ class mclass:
         y = self.y1[self.x1.index(x)]
         if y != 0: # there is no room over the highest peak
             self.annotate.set_text("%s, %s" % (x, format(y, '.2f')))
+            self.annotate.xy = (x, y) # matplotlib hides the text if this point is out of the plot
             self.annotate.set_position((x, y + 5))
             self.annotate.set_visible(True)
 
@@ -1494,6 +1495,7 @@ window.mainloop()
 #   answering in the next measurement.
 # - Fixed: with Audio and an external generator, the measurement ended with an error if there was no signal.
 # - Fixed: the peak of the fundamental was not marked with 20 and 50 Hz, because it is in the first bin.
+# - Fixed: the text of the peak was not shown if 20 Hz was out of the X axis, after zooming.
 # - bin_to_freq_mid() and its constants removed. They were not used any longer.
 # - Help updated with all of the above.
 #

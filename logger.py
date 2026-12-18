@@ -649,6 +649,8 @@ class mclass:
         self.vline.set_xdata([x, x])
         self.vline.set_visible(True)
         self.annotate.set_text("%.2f s, %.3f V" % (x / 1000, y))
+        # matplotlib hides the text if its point (xy) is out of the plot, so it has to be the reading
+        self.annotate.xy = (x, y)
         # 5% of the height over the reading, and to the left of the line near the right edge
         self.annotate.set_position((x, y + (top - bottom) * 0.05))
         self.annotate.set_ha('right' if x > left + (right - left) * 0.75 else 'left')
@@ -822,3 +824,4 @@ if __name__ == '__main__':
 #   the other, and the meter could have lost one, such as the range or the NPLC, without any error. This was found
 #   with fft.py. The readings are not slower, because :READ? has an answer.
 # - The settings are sent twice when connecting, in case one is lost.
+# - Fixed: the text of the mouse was not shown if 0 V was out of the Y axis, for example with a steady voltage.
