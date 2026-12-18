@@ -4,7 +4,7 @@
 #Detailed list of changes at the end of this file
 
 # settings
-SIM = 1 # do not interact with equipment, just sim data
+SIM = 0 # do not interact with equipment, just sim data
 DEBUG = 0 # print debug data on terminal
 DISPLAY = 0 # display on or off
 WINDOW_TIME = 3000 # in ms
@@ -12,6 +12,8 @@ REFRESH_TIME = 0.05 # in seconds. Used only on simulation
 PORT_LINUX = '/dev/ttyUSB0'
 PORT_WINDOWS = 'COM3' # see the number in the Device Manager, Ports (COM & LPT)
 SERIAL_TIMEOUT = 2 # in seconds. Max time to wait for an answer (more is added for high NPLC)
+COMMAND_WAIT = 0.05 # in seconds, after each command that has no answer, so the meter does not lose the next one.
+                    # Do not lower it: in fft.py, with 0.02 the meter lost commands. It does not slow down the readings
 NPLC_VALUES = ('0.01', '0.1', '1', '10') # options offered
 NPLC = '1' # default integration time, in power line cycles
 AUTOZERO = 1 # default autozero, on or off
@@ -97,6 +99,13 @@ VALUES ON SCREEN
 - readings/sec: real measuring speed, averaged over the last 3 seconds.
   It depends on NPLC, autozero and the serial port.
 - max, min, avg, std: statistics of the readings shown in the plot.
+
+MOUSE
+-----
+- Move over the plot: shows the time and the voltage of the closest
+  reading, with a red dotted line. The time counts from START or CLEAR.
+- Out of the plot, the mark stays on the last reading, also in SAVE PNG.
+- Right click: removes the mark.
 
 CHECKBOXES
 ----------
@@ -279,7 +288,16 @@ class mclass:
         self.ax.yaxis.set_minor_locator(AutoMinorLocator())
         self.ax.ticklabel_format(axis='y', useOffset=False) # always full values: 412.3, not +4.12e2
         self.line, = self.ax.plot([], [], color="xkcd:orange")
+        self.ax.margins(y=0.12) # room for the text over the highest reading
+        # mark on the reading closest to the mouse, same style as in fft.py
+        self.vline = self.ax.axvline(x=0, color='red', ls=':', lw=2, visible=False)
+        self.annotate = self.ax.annotate("", xy=(0, 0), color='cyan', fontsize=12, visible=False)
+        self.mouse_x = None     # in pixels, while the mouse is over the plot
+        self.marked_ms = None   # time of the marked reading
         self.canvas = FigureCanvasTkAgg(self.fig, master=window)
+        self.canvas.mpl_connect('motion_notify_event', self.mouse_move)
+        self.canvas.mpl_connect('axes_leave_event', self.mouse_leave)
+        self.canvas.mpl_connect('button_press_event', self.mouse_click)
         #end of ui
 
         # closing with the X does the same as QUIT
@@ -364,13 +382,7 @@ class mclass:
             if DEBUG:
                 print('version: {}'.format(repr(resp)))
 
-            self.send_cmd(':SENS:FUNC \'VOLT:DC\'')
-            self.send_cmd(self.range_cmd())                    #Autorange or fixed 1000 V range
-            self.send_cmd(self.display_cmd())
-            self.send_cmd(self.nplc_cmd())                     #Integration time, see HELP_TEXT
-            self.send_cmd(self.azero_cmd())                    #Autozero, see HELP_TEXT
-            self.send_cmd(':SENS:VOLT:DC:AVER:STAT OFF')       #Turn off averaging filter for speed
-            self.send_cmd(':TRIG:COUN 1')
+            self.configure()
             self.connected = True
             return True
         except KeithleyTimeout as e:
@@ -413,6 +425,17 @@ class mclass:
         messagebox.showerror(title, msg)
         return False
 
+    def configure(self):
+        """Send the settings, twice: a lost command gives no error, and repeating them does no harm"""
+        for i in range(2):
+            self.send_cmd(':SENS:FUNC \'VOLT:DC\'')
+            self.send_cmd(self.range_cmd())                    #Autorange or fixed 1000 V range
+            self.send_cmd(self.display_cmd())
+            self.send_cmd(self.nplc_cmd())                     #Integration time, see HELP_TEXT
+            self.send_cmd(self.azero_cmd())                    #Autozero, see HELP_TEXT
+            self.send_cmd(':SENS:VOLT:DC:AVER:STAT OFF')       #Turn off averaging filter for speed
+            self.send_cmd(':TRIG:COUN 1')
+
     def close_serial(self):
         """Turn the VFD display back on and close the port"""
         self.connected = False
@@ -443,7 +466,7 @@ class mclass:
         if '?' in cmd:
             self.ser.reset_input_buffer() # drop any late answer to a previous query
         self.write(cmd)
-        if cmd.startswith(':SENS:VOLT:DC:NPLC'):
+        if cmd.startswith(':SENS:VOLT:DC:NPLC '):
             # a reading takes longer with high NPLC, more so with autozero and autorange
             self.ser.timeout = SERIAL_TIMEOUT + 0.4 * float(cmd.split()[1])
 
@@ -455,6 +478,7 @@ class mclass:
 
             return response
         else:
+            time.sleep(COMMAND_WAIT)
             return None
 
     def measure(self):
@@ -524,6 +548,7 @@ class mclass:
             self.plot_packed = True
 
         self.data = Readings()
+        self.marked_ms = None
         self.offset_ms = 0
         self.worker_error = None
         self.cmd_queue = queue.Queue() # drop commands left over if the last run ended with an error
@@ -579,15 +604,61 @@ class mclass:
     def redraw(self):
         ms, value = self.visible_data()
         self.line.set_data(*decimate(ms, value))
-        self.ax.relim()
+        self.vline.set_visible(False) # so it does not count for the limits of the plot
+        self.ax.relim(visible_only=True)
         self.ax.autoscale_view()
+        self.mark_reading()
         self.canvas.draw_idle()
         self.update_measurements(value)
+
+    #### mouse
+    def mouse_move(self, event):
+        if event.inaxes is None: return
+        self.mouse_x = event.x
+        self.mark_reading()
+        self.canvas.draw_idle()
+
+    def mouse_leave(self, event):
+        self.mouse_x = None # the mark stays on the last reading
+
+    def mouse_click(self, event):
+        if event.button != 3: return
+        self.mouse_x = None
+        self.marked_ms = None
+        self.mark_reading()
+        self.canvas.draw_idle()
+
+    def mark_reading(self):
+        """Vertical line and text (time and voltage) on the reading closest to the mouse. While measuring
+        the plot moves under the mouse, so it is also called each time the plot is redrawn"""
+        self.vline.set_visible(False)
+        self.annotate.set_visible(False)
+        ms, value = self.visible_data()
+        valid = ~np.isnan(value) # readings with overflow have no value to show
+        ms, value = ms[valid], value[valid]
+        if not len(ms): return
+        if self.mouse_x is not None:
+            x = self.ax.transData.inverted().transform((self.mouse_x, 0))[0]
+            self.marked_ms = ms[np.abs(ms - x).argmin()]
+        if self.marked_ms is None or not ms[0] <= self.marked_ms <= ms[-1]: return
+
+        x = self.marked_ms
+        y = value[np.abs(ms - x).argmin()]
+        left, right = self.ax.get_xlim()
+        bottom, top = self.ax.get_ylim()
+        self.vline.set_xdata([x, x])
+        self.vline.set_visible(True)
+        self.annotate.set_text("%.2f s, %.3f V" % (x / 1000, y))
+        # 5% of the height over the reading, and to the left of the line near the right edge
+        self.annotate.set_position((x, y + (top - bottom) * 0.05))
+        self.annotate.set_ha('right' if x > left + (right - left) * 0.75 else 'left')
+        self.annotate.set_visible(True)
 
     def clear_chart(self):
         if self.running:
             self.offset_ms = round((time.perf_counter() - self.plot_start_time) * 1000)
         self.data = Readings()
+        self.marked_ms = None
         self.redraw()
 
     def update_measurements(self, value):
@@ -742,3 +813,12 @@ if __name__ == '__main__':
 # - Not changed: SIM = 1
 # - pandas is no longer needed.
 # - Old TODO list removed.
+#
+# CHANGES - after the first tests with the real meter
+# - Moving the mouse over the plot shows the time and the voltage of the closest reading over it, in the
+#   same style as fft.py. It also works while measuring. Right click removes the mark.
+# - A little more room at the top and bottom of the plot, so that text always fits.
+# - A wait of 0.05 s after each command without an answer (COMMAND_WAIT). Before, the settings were sent one after
+#   the other, and the meter could have lost one, such as the range or the NPLC, without any error. This was found
+#   with fft.py. The readings are not slower, because :READ? has an answer.
+# - The settings are sent twice when connecting, in case one is lost.

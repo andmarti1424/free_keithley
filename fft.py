@@ -12,7 +12,7 @@
 """
 NOTES
 
-#max FFT freq: 20460Hz
+#max FFT freq: 20440Hz
 
 #Keithley 2015 does not allow to change OUTPUT data format to SREAL to increase FFT speed if using RS232! :(
 my RS232 times are:
@@ -23,11 +23,13 @@ my RS232 times are:
 # Some settings
 PORT_LINUX = '/dev/ttyUSB0'
 PORT_WINDOWS = 'COM3' # see the number in the Device Manager, Ports (COM & LPT)
-SIM = 1 # do not interact with equipment, just sim data
+SIM = 0 # do not interact with equipment, just sim data
 DEBUG = 0 # print debug data on terminal
 DISPLAY = 0 # display on or off
 UPDATE_INTERVAL= 0.1 # in seconds, time between simulated measurements. Only used on sim.
 POLL_TIME = 50 # in ms. How often the window looks for new results
+COMMAND_WAIT = 0.05 # in seconds, after each command that has no answer, so the meter does not lose the next one.
+                    # Do not lower it: with 0.02 the real meter lost commands and stopped answering
 # max time without receiving anything from the meter, in seconds
 TIMEOUT_CONNECT = 5
 TIMEOUT = 15
@@ -40,20 +42,16 @@ MAX_SIGGEN_AMP = 2 # in Vrms. Safety limit
 VPP_PER_VRMS = 2 * 2 ** 0.5 # only for a sine wave, the only shape of CH1
 DEFAULT_DUMMY_RESISTANCE = 8 # in ohms
 BOTTOM_DB = -100 # bottom dB in graph
-SIGGEN_FREQS = [20, 40, 60, 80, 100, 120, 200, 500, 1000, 2000, 4500, 5000, 10000, 20000] # in Hz, multiples of 20
+SIGGEN_FREQS = [20, 40, 50, 60, 80, 100, 120, 200, 500, 1000, 2000, 4500, 5000, 10000, 20000] # in Hz. See bin_width()
 IMPEDANCES = [4, 8, 16] # in ohms
-BIN_WIDTH = 20 # in Hz
+BIN_WIDTH = 20 # in Hz. With 50 Hz it is 50, see bin_width()
 OVERFLOW = 9e37 # the meter sends 9.9e37 when it has no valid value
-MAX_BINS = 1023 # limit of the meter: 20460 Hz
+MAX_BINS = 1022 # up to 20440 Hz. The meter accepts 1023, but the last one comes without a valid value
 QUICK_MIN_BINS = 250 # quick FFT: at least up to 5 kHz...
 QUICK_HARMONICS = 5 # ...and at least up to this harmonic
-DEFAULT_FFT_SIZE = 'Complete' # or 'Quick'
-
-fft_bin_width = 20
-non_50_m = 68.4758620689655
-non_50_b = 22.5241379310355
-non_50_m = ((50000-20)/748.0)
-non_50_b = 20
+MAX_HARMONICS = 20 # with 'Audio', last harmonic to read
+AUDIO_LOW = 1020 # in Hz. 'Audio' reads every bin up to here, and then only the harmonics
+DEFAULT_FFT_SIZE = 'Audio' # or 'Quick' or 'Complete'
 
 import sys
 import matplotlib
@@ -71,6 +69,7 @@ import math
 import threading
 from tkinter import messagebox
 import errno
+from datetime import datetime
 import queue
 import traceback
 import serial
@@ -94,18 +93,52 @@ def setup_window(window):
     window.geometry('%dx%d' % (window.winfo_screenwidth(), window.winfo_screenheight() - 90))
     window.state('zoomed')
 
-def bins_to_read(size, freq):
-    """Quantity of FFT bins to ask for, from 1 to 1023"""
-    if size == 'Complete': return MAX_BINS
+def bin_width(freq, internal=True):
+    """Every bin is 20 Hz wide, except with 50 Hz from the internal generator: 50 is not a multiple of 20,
+    so with 50 Hz bins each harmonic falls exactly in its own bin"""
+    return 50 if internal and freq == 50 else BIN_WIDTH
+
+def last_bin(width):
+    """Last bin to ask for: the limit of the meter, or the one that reaches the same frequency"""
+    return MAX_BINS * BIN_WIDTH // width
+
+def bins_to_read(size, freq, internal=True):
+    """Quantity of FFT bins to ask for, with Complete and Quick"""
+    width = bin_width(freq, internal)
+    if size == 'Complete': return last_bin(width)
     # 10 more, because a peak in the last bin can not be recognized
-    return min(MAX_BINS, max(QUICK_MIN_BINS, round(QUICK_HARMONICS * freq / BIN_WIDTH)) + 10)
+    minimum = QUICK_MIN_BINS * BIN_WIDTH // width
+    return min(last_bin(width), max(minimum, round(QUICK_HARMONICS * freq / width)) + 10)
+
+def harmonic_bins(freq, internal=True):
+    """Bins of the fundamental and its harmonics, up to MAX_HARMONICS or the last bin"""
+    width = bin_width(freq, internal)
+    bins = {round(h * freq / width) for h in range(1, MAX_HARMONICS + 1)} if freq < OVERFLOW else set()
+    return sorted(b for b in bins if 1 <= b <= last_bin(width))
+
+def low_bins(freq, internal=True):
+    """With Audio, quantity of bins from the first one that are all read"""
+    return AUDIO_LOW // bin_width(freq, internal)
+
+def bin_ranges(bins, low, near=0):
+    """(first, last) ranges to ask for: the first 'low' bins, and then each bin, with 'near' neighbors at each side.
+    Each request takes about as long as one more bin, so ranges with one bin or less between them are joined"""
+    ranges = [[1, low]]
+    for b in bins:
+        first, last = max(1, b - near), min(MAX_BINS, b + near)
+        if first - ranges[-1][1] <= 2: ranges[-1][1] = max(last, ranges[-1][1])
+        else: ranges.append([first, last])
+    return ranges
 
 def bins_table():
-    """Bins for each input frequency, for the help"""
-    lines = ["   Frequency       Quick                  Complete"]
+    """What is read with each input frequency, for the help"""
+    lines = ["  Frequency   Audio: 20-1020 Hz and      Quick          Complete"]
     for f in SIGGEN_FREQS:
-        q = bins_to_read('Quick', f); c = bins_to_read('Complete', f)
-        lines.append("  %6d Hz    %4d, to %5d Hz     %4d, to %5d Hz" % (f, q, q * BIN_WIDTH, c, c * BIN_WIDTH))
+        width = bin_width(f)
+        above = [b * width for b in harmonic_bins(f) if b > low_bins(f)]
+        audio = "%d harm. to %d Hz" % (len(above), above[-1]) if above else "nothing else"
+        q, c = bins_to_read('Quick', f), bins_to_read('Complete', f)
+        lines.append(" %6d Hz   %-21s %4d, %5d Hz  %4d, %5d Hz" % (f, audio, q, q * width, c, c * width))
     return '\n'.join(lines)
 
 HELP_TEXT = """\
@@ -120,10 +153,12 @@ shows the total distortion and a plot with every frequency found.
 Each cycle, until STOP is clicked:
  1. The program sets the generator and the type of measurement.
  2. The meter measures frequency, level and distortion.
- 3. The meter measures again, now with 20 Hz bins, and sends the FFT.
+ 3. The meter measures again, now with 20 Hz bins, and sends the FFT, or the
+    part of it chosen in FFT size.
  4. The program draws the plot and starts again.
 The FFT has hundreds of values and the serial port is slow, so each cycle
-takes several seconds.
+takes several seconds: about 17 with Complete and 7 with Quick (measured
+with 1 kHz), and between 4 and 5 with Audio.
 
 PARAMETERS
 ----------
@@ -136,17 +171,23 @@ PARAMETERS
   definition include everything that is not the fundamental.
 - Use internal SIG-GEN (CH1): on, the tone comes from the meter. It is
   always a sine wave. Off, use your own generator, with a frequency that
-  is a multiple of 20 Hz.
+  is a multiple of 20 Hz (50 Hz is only exact with the internal one).
 - SIG-GEN frequency and amplitude: the amplitude can be typed in Vrms or
   Vpp, with a maximum of 2 Vrms (5.657 Vpp). Start low with an amplifier.
-- FFT size: Complete reads the 1023 bins, up to 20460 Hz. Quick reads only
-  the first ones, up to the 5th harmonic and never less than 5 kHz, so each
-  cycle is shorter. It can be changed while measuring, and is used from the
-  next FFT. The quantity of bins of the plot is shown next to it.
+- FFT size: which part of the FFT is read from the meter. It can be changed
+  while measuring, and is used from the next FFT. The quantity of bins of
+  the plot is shown next to it.
+    Audio: every bin from 20 to 1020 Hz, where mains hum and ripple are,
+    and above that only the harmonics, up to the 20th. With 1 kHz: 2, 3, 4
+    ... 20 kHz. It is the default, for everyday use.
+    Quick: every bin up to the 5th harmonic, and never less than 5 kHz.
+    Complete: the 1022 bins, up to 20440 Hz (408 with a 50 Hz tone). It is
+    the only one that shows the noise up to 20 kHz.
 - Y axis bottom, start freq., stop freq.: only change the view. They do
   not change the measurement.
 - Calculate power, dummy load impedance: see below.
-- debug: prints the serial port traffic on the terminal.
+- debug: prints the serial port traffic on the terminal. The time that each
+  step takes is always printed there, except in simulation.
 - VFD display: turns the display of the meter on or off.
 OVERFLOW in a result means that the meter had no valid value: check the
 connections and the level of the signal.
@@ -164,9 +205,10 @@ It takes samples of the input, calculates the FFT in its own processor
 WHAT THE PROGRAM CALCULATES
 ---------------------------
  - THD and THDN in dB: 20 x log10(% / 100). For example, 0.1 % is -60 dB.
- - Frequency of each bin: bin number x 20 Hz.
+ - Frequency of each bin: bin number x 20 Hz (x 50 Hz with a 50 Hz tone).
  - Level of each bin relative to the highest one, which becomes 0 dB.
- - Peaks: the 10 highest of the visible part of the plot.
+ - Peaks: the 10 highest of the visible part of the plot. With Audio, also
+   every harmonic above 1020 Hz.
  - Power: Vrms x Vrms / load impedance. It is only right if the Keithley is
    measuring on that load.
 
@@ -180,13 +222,21 @@ Each result is kept in a "bin", a box for one frequency and its closest
 neighbors. Here there is one every 20 Hz: bin 1 is 20 Hz, bin 50 is
 1000 Hz. The width is 1 / capture time: 20 Hz means 50 ms of signal.
 
-The meter can return up to 1023 bins, which is 20460 Hz. With Quick, the
-program asks for fewer. The magnitudes are the same, there are just fewer
-of them:
+With 50 Hz from the internal SIG-GEN the bins are 50 Hz wide: bin 1 is
+50 Hz, bin 2 is 100 Hz... because 50 is not a multiple of 20. Mains hum is
+also 50 Hz in many countries, and can not be told apart from the signal.
+
+The meter can return up to 1022 bins, which is 20440 Hz. Quick and Audio
+ask for fewer. The magnitudes are the same, there are just fewer of them:
 
 @BINS@
 
-Without internal SIG-GEN, Quick uses the frequency measured by the meter.
+In the Audio column the tone counts as the 1st harmonic. Only the bins that
+are drawn are read: 70 with 1 kHz.
+
+Without internal SIG-GEN, Quick and Audio use the frequency measured by the
+meter. Audio then also reads the two neighbors of each harmonic, and takes
+the highest one, because the frequency may not be exact.
 
 NO WINDOW (HANN, HAMMING) IS APPLIED
 ------------------------------------
@@ -198,9 +248,9 @@ Keithley does not document it, but the shape of the measured peaks matches
 a rectangular window, which is the same as no window.
 
 It is not a problem with the internal generator: all the frequencies
-offered are multiples of 20 Hz, so each one falls exactly in its bin. With
-an external generator that is not exact, the peak gets wider at its base
-and can hide small harmonics.
+offered are multiples of the bin width, so each one falls exactly in its
+bin. With an external generator that is not exact, the peak gets wider at
+its base and can hide small harmonics.
 
 HOW THE PLOT IS DRAWN
 ---------------------
@@ -209,8 +259,10 @@ HOW THE PLOT IS DRAWN
 - Vertical axis: level in dB, relative to the highest peak.
      -20 dB = 10 %      -40 dB = 1 %
      -60 dB = 0.1 %     -80 dB = 0.01 %
-- Blue line: joins the values of all the bins.
-- Cyan crosses: the 10 highest peaks.
+- Blue line: joins the values of all the bins. With Audio, above 1020 Hz
+  there is only one vertical line for each harmonic: the space between them
+  was not read, it does not mean that there is no noise.
+- Cyan crosses: the highest peaks, and the harmonics above 1020 Hz of Audio.
 - Red dotted line: peak closest to the cursor. Its frequency and level are
   shown below the plot.
 Each new FFT replaces the previous one. There is no averaging.
@@ -221,12 +273,18 @@ HOW TO READ IT
 - Peaks at 2, 3, 4... times its frequency: harmonics, that is, distortion.
 - Peaks at 50 Hz: mains hum. At 100, 200, 300 Hz: ripple of the power
   supply (60 and 120, 240, 360 Hz in 60 Hz countries).
+  150, 250 Hz and other multiples of 50 fall between two bins, and are seen
+  in the closest ones (140 and 160, 240 and 260).
 - Irregular line at the bottom: noise.
-With tones of 20, 40, 100 or 200 Hz, harmonics can fall on the ripple and
-can not be told apart. 120 Hz is a better choice with 50 Hz mains.
+With tones of 20, 40, 50, 100 or 200 Hz, the tone or its harmonics can fall
+on the hum or the ripple, and can not be told apart. 120 Hz is a
+better choice with 50 Hz mains.
 
 The internal generator has its own distortion: up to -64 dB (0.06 %) by
 specification. To know yours, connect it straight to the meter input.
+
+If the highest bin is not the one of the SIG-GEN, there is a WARNING on the
+terminal: check the connections and the level.
 
 MOUSE
 -----
@@ -240,7 +298,8 @@ MOUSE
 BUTTONS
 -------
 - START / STOP: STOP interrupts the measurement and turns the generator
-  off. Incomplete data is discarded and the last complete plot remains.
+  off. If the meter does not confirm it, there is a warning. Incomplete data
+  is discarded and the last complete plot remains.
 - EXPORT: saves the last FFT (frequency and dB) to fft.csv, replacing the
   previous file.
 - QUIT: stops, turns the generator off and exits.
@@ -284,11 +343,11 @@ class mclass:
             #self.x1 = [20, 50, 100, 200, 500, 900, 1000, 1060, 1080, 2000, 5000, 7500, 10000, 20000]
             #self.y1 = [-80, -70, -60, -82, -56, -75, 0, -70, -65, -70, -85, -82, -92, -75]
             df=pd.read_csv("fft_testdata.csv")
-            # the file has 750 bins. The rest, up to 1023, is made up noise
+            # the file has 750 bins. The rest, up to MAX_BINS, is made up noise
             extra = MAX_BINS - len(df)
             self.x1 = df["bin"].values.tolist() + [BIN_WIDTH * (len(df) + i + 1) for i in range(extra)]
             self.y1 = df["dB"].values.tolist() + np.random.uniform(-110, -92, extra).tolist()
-        self.sim_x, self.sim_y = self.x1, self.y1
+        self.sim_y = self.y1
 
         #setup UI
         #self.window['bg'] = 'silver'
@@ -383,7 +442,7 @@ class mclass:
         self.lbl_fftsize.place(x = px(40), y = px(660))
         self.str_fftsize = StringVar()
         self.str_fftsize.set(DEFAULT_FFT_SIZE)
-        self.cmb_fftsize = ttk.Combobox(window, values=['Quick', 'Complete'], textvariable=self.str_fftsize, font=('Courier New', 18), width=9)
+        self.cmb_fftsize = ttk.Combobox(window, values=['Audio', 'Quick', 'Complete'], textvariable=self.str_fftsize, font=('Courier New', 18), width=9)
         self.cmb_fftsize['state'] = 'readonly'
         self.cmb_fftsize.bind('<<ComboboxSelected>>', self.change_fftsize)
         self.cmb_fftsize.place(x = px(245), y = px(660))
@@ -491,6 +550,7 @@ class mclass:
         self.plotpeaks = None
         self.current_peak = None
         self.peaks_indexes = []
+        self.joined = 0 # quantity of points of the plot joined by a line. The rest are single harmonics
 
         #focus
         self.etr_harm_qty.icursor(1)
@@ -607,9 +667,8 @@ class mclass:
         self.check_stop()
         if '?' in cmd: self.ser.reset_input_buffer() # drop any late answer
         self.write(cmd)
-        time.sleep(0.05)
 
-        if '?' in cmd:
+        if '?' in cmd: # no wait here: the answer already means that the meter is ready
             response = self.read(timeout)
 
             if ',' in response:
@@ -617,6 +676,7 @@ class mclass:
 
             return response
         else:
+            time.sleep(COMMAND_WAIT)
             return None
 
     def update_power(self, event=None):
@@ -691,11 +751,14 @@ class mclass:
     def enable_siggen(self, p):
         if not SIM and p['siggen']:
             if DEBUG: print("Setting up internal SIGGEN")
-            #self.send_cmd(':SENS:DIST:FREQ:AUTO OFF')
-            self.send_cmd(':OUTP:FREQ %d' % p['freq']) #;set frequency in Hz
-            self.send_cmd(':OUTP:IMP HIZ') #;set high impedance source
-            self.send_cmd(':OUTP:AMPL %.3f' % p['amp']) #;set amplitude in Vrms
-            self.send_cmd(':OUTP:CHAN2 ISINE') #;select inverted sine
+            # twice before turning it on: if the command of the amplitude was lost, the output could be much higher.
+            # Do not ask the meter for these settings here: it stopped answering the next measurement
+            for i in range(2):
+                #self.send_cmd(':SENS:DIST:FREQ:AUTO OFF')
+                self.send_cmd(':OUTP:FREQ %d' % p['freq']) #;set frequency in Hz
+                self.send_cmd(':OUTP:IMP HIZ') #;set high impedance source
+                self.send_cmd(':OUTP:AMPL %.3f' % p['amp']) #;set amplitude in Vrms
+                self.send_cmd(':OUTP:CHAN2 ISINE') #;select inverted sine
             self.send_cmd(':OUTP ON') #;turn on source
 
     def setup_thd_measurement(self, p):
@@ -721,29 +784,47 @@ class mclass:
         if perc >= OVERFLOW: return 'OVERFLOW'
         return format(20 * math.log10(perc / 100), '.6f') if perc > 0 else '-'
 
-    # FFT Bin number to frequency midpoint empirically derived
-    # since I can't find documentation on the FFT:BINS cmd
-    #
-    def bin_to_freq_mid(self, x):
-        if fft_bin_width == 20:
-            m = 20
-            b = 20
-        else:
-            m = non_50_m
-            b = non_50_b
+    def check_fundamental(self, highest, freq):
+        """The highest bin has to be the one of the generator"""
+        if highest != freq:
+            print("WARNING: the highest bin is %d Hz, not the SIG-GEN frequency (%d Hz). Check the connections and the level"
+                  % (highest, freq), flush=True)
 
-        return m*x + b
+    def read_audio(self, freq, exact):
+        """Read every bin up to AUDIO_LOW, and above that only the ones of the harmonics"""
+        low = low_bins(freq, exact)
+        width = bin_width(freq, exact)
+        bins = harmonic_bins(freq, exact)
+        # without a valid frequency there are no harmonics to look for, only the first bins
+        # With the internal generator each harmonic is exactly in its bin. With an external one it may be in
+        # a neighbor, so the highest of the three is used, unless the neighbors are other harmonics
+        near = 0 if exact or freq < 4 * BIN_WIDTH else 1
+        mag = {} # bin: magnitude
+        for first, last in bin_ranges([b for b in bins if b > low], low, near):
+            answer = self.send_cmd(':DIST:FFT:BINS? %d,%d' % (first, last), TIMEOUT_BINS)
+            if isinstance(answer, str): answer = [answer] # only one bin
+            mag.update((first + i, float(m)) for i, m in enumerate(answer) if float(m) <= 200)
+        self.print_received(len(mag))
 
+        best = [max((b for b in range(c - near, c + near + 1) if b in mag), key=mag.get, default=None) for c in bins if c > low]
+        joined = [b for b in range(1, low + 1) if b in mag]
+        best = joined + sorted({b for b in best if b is not None and b > low})
+        if not best: raise ValueError("the FFT has no valid bins")
+        max_mag = max(mag[b] for b in best)
+        if exact: self.check_fundamental(max(best, key=mag.get) * width, freq)
+        self.results.put(('fft', ([b * width for b in best], [mag[b] - max_mag for b in best], len(joined))))
 
-#    def freq_to_bin(x):
-#        if fft_bin_width == 20:
-#            m = 1.0/20.0
-#            b = -1.0
-#        else:
-#            m = 1.0/non_50_m
-#            b = - non_50_b/non_50_m
-#        return int(m*x + b)
+    def print_received(self, n):
+        self.print_time("%d bins received" % n)
+        print("%s total: %.3f s" % (' ' * 13, time.perf_counter() - self.cycle_start), flush=True)
 
+    def print_time(self, text, start=False):
+        """Print the time of each step, and the seconds since the previous one"""
+        now = time.perf_counter()
+        if start: self.cycle_start = self.last_step = now
+        clock = datetime.now().strftime('%H:%M:%S.%f')[:-3]
+        print("%s  %-28s %7.3f s" % (clock, text, now - self.last_step), flush=True)
+        self.last_step = now
 
     def measure_thd(self, p):
         """
@@ -774,12 +855,18 @@ class mclass:
             self.sim_y = list(self.sim_y)
             self.sim_y[2] -= 2
             if self.sim_y[2] <= -90: self.sim_y[2] += 75
-            n = bins_to_read(p['size'], p['freq'])
-            self.results.put(('fft', (self.sim_x[:n], self.sim_y[:n])))
+            width = bin_width(p['freq'])
+            if p['size'] == 'Audio':
+                low = low_bins(p['freq'])
+                bins = list(range(1, low + 1)) + [b for b in harmonic_bins(p['freq']) if b > low]
+            else:
+                low = bins_to_read(p['size'], p['freq'])
+                bins = range(1, low + 1)
+            self.results.put(('fft', ([b * width for b in bins], [self.sim_y[b-1] for b in bins], low)))
             return
 
+        self.print_time("--- start", start=True)
         self.setup_thd_measurement(p)
-        #if self.str_SIGGEN_freq != "20" and fft_bin_width != 20: self.send_cmd(':SENS:DIST:FREQ:AUTO ON')
         self.send_cmd(':SENS:DIST:FREQ:AUTO ON')
 
         # one single reading: in percent, or in dB for SINAD
@@ -799,16 +886,26 @@ class mclass:
             perc = self.to_text(dist)
             dB = self.perc_to_dB(dist)
         if DEBUG: print("freq: %s Hz, amplitude: %s Vrms, %s: %s %%, %s dB" % (hz, vrms, p['type'], perc, dB))
+        self.print_time("%s measured" % p['type'])
         self.results.put(('thd', {'hz': self.to_text(hz), 'vrms': vrms, 'dB': dB, 'perc': perc}))
 
         self.setup_thd_measurement(p)
-        self.send_cmd(':SENS:DIST:FREQ 20') # attempt 20 Hz bins
+        freq = p['freq'] if p['siggen'] else hz
+        width = bin_width(freq, p['siggen'])
+        # this also sets the width of the bins, to the same value (below about 61 Hz)
+        self.send_cmd(':SENS:DIST:FREQ %d' % width)
         self.send_cmd(':INIT')
         self.send_cmd('*OPC?')
+        self.print_time("FFT calculated")
 
-        binsn = bins_to_read(p['size'], p['freq'] if p['siggen'] else hz)
+        if p['size'] == 'Audio':
+            self.read_audio(freq, p['siggen'])
+            return
+
+        binsn = bins_to_read(p['size'], freq, p['siggen'])
         if DEBUG: print("input freq: ", hz, "bins: ", binsn)
         bins_raw = [float(i) for i in self.send_cmd(':DIST:FFT:BINS? 1,%s' % binsn, TIMEOUT_BINS)]
+        self.print_received(len(bins_raw))
 
         # For some reason, the Keithley 2015 returns 9.91e+37 when it's out of
         # range, prune these values
@@ -822,8 +919,9 @@ class mclass:
         # Normalize FFT
         max_mag = max(bins_raw)
         if DEBUG: print("Maximum magnitude of FFT = {}".format(max_mag))
-        x = [self.bin_to_freq_mid(i) for i in range(len(bins_raw))]
-        self.results.put(('fft', (x, [i - max_mag for i in bins_raw])))
+        x = [(i + 1) * width for i in range(len(bins_raw))]
+        if p['siggen']: self.check_fundamental(x[bins_raw.index(max_mag)], freq)
+        self.results.put(('fft', (x, [i - max_mag for i in bins_raw], len(x))))
 
     def display_cmd(self):
         return 'DISP:ENAB ON' if self.chk_display_var.get() else 'DISP:ENAB OFF'
@@ -887,8 +985,12 @@ class mclass:
 
     def show_bins(self, event=None):
         """Quantity of bins of the next FFT. When it arrives, poll() shows the real quantity"""
-        if self.str_fftsize.get() == 'Quick' and self.chk_SIGGEN_var.get() == 0:
+        if self.str_fftsize.get() != 'Complete' and self.chk_SIGGEN_var.get() == 0:
             self.str_bins.set("") # depends on the frequency that the meter finds
+        elif self.str_fftsize.get() == 'Audio':
+            freq = int(self.str_SIGGEN_freq.get())
+            low = low_bins(freq)
+            self.str_bins.set("%d bins" % (low + len([b for b in harmonic_bins(freq) if b > low])))
         else:
             self.str_bins.set("%d bins" % bins_to_read(self.str_fftsize.get(), int(self.str_SIGGEN_freq.get())))
 
@@ -1010,7 +1112,7 @@ class mclass:
             self.str_dB.set(data['dB'])
             self.update_power()
         else:
-            self.x1, self.y1 = data
+            self.x1, self.y1, self.joined = data
             self.str_bins.set("%d bins" % len(self.x1))
             if not self.plot_packed: self.plot()
             self.replot()
@@ -1047,7 +1149,8 @@ class mclass:
             limit = time.monotonic() + TIMEOUT_BINS
             while self.ser.read(256) and time.monotonic() < limit: pass
             self.send_cmd(':ABOR')
-            if p['siggen']: self.send_cmd(':OUTP OFF') #;turn off source
+            if p['siggen']:
+                for i in range(2): self.send_cmd(':OUTP OFF') #;turn off source. Twice, in case one is lost
             self.send_cmd('*OPC?', TIMEOUT_CONNECT) # an answer means that the previous commands were processed
         except (KeithleyTimeout, serial.SerialException, OSError, ValueError):
             self.siggen_maybe_on = p['siggen']
@@ -1093,13 +1196,17 @@ class mclass:
         self.fig.tight_layout()
 
     def find_visible_peaks(self):
-        """Positions in x1 of the 10 highest peaks of the visible part"""
+        """Positions in x1 of the visible single harmonics, and the 10 highest peaks of the visible line"""
         left, right = self.fig.axes[0].get_xlim()
-        l_index = self.x1.index(self.find_nearest(self.x1, left))
-        r_index = self.x1.index(self.find_nearest(self.x1, right))
-        peaks, peak_dict = find_peaks(self.y1[l_index:r_index+1], height=(None, None), prominence=5)
+        harmonics = [i for i in range(self.joined, len(self.x1)) if left <= self.x1[i] <= right]
+        line = [i for i in range(self.joined) if left <= self.x1[i] <= right]
+        if len(line) < 3: return harmonics
+        peaks, peak_dict = find_peaks(self.y1[line[0]:line[-1]+1], height=(None, None), prominence=5)
         highest = np.argsort(peak_dict['peak_heights'])[::-1][:10]
-        return [int(i) + l_index for i in sorted(peaks[highest])]
+        found = {int(i) + line[0] for i in peaks[highest]}
+        # find_peaks does not see the first bin, where the fundamental is with 20 and 50 Hz
+        if line[0] == 0 and self.y1[0] == max(self.y1): found.add(0)
+        return sorted(found) + harmonics
 
     def set_xticks(self, ax):
         """Usual frequencies. If less than 3 are visible, the limits are added"""
@@ -1122,7 +1229,11 @@ class mclass:
         ax.set_ylim([bottom, 0])
         ax.set_xlim([float(self.str_startfreq.get()), float(self.str_stopfreq.get())])
         self.set_xticks(ax)
-        self.plotline.set_data(self.x1, self.y1)
+        # a line that joins the first points, and a vertical one for each harmonic. The nan separates them
+        n = self.joined
+        x = self.x1[:n] + [np.nan] + np.repeat(self.x1[n:], 3).tolist()
+        y = self.y1[:n] + [np.nan] + [v for h in self.y1[n:] for v in (-300, h, np.nan)]
+        self.plotline.set_data(x, y)
         self.peaks_indexes = self.find_visible_peaks()
         self.plotpeaks.set_data([self.x1[i] for i in self.peaks_indexes], [self.y1[i] for i in self.peaks_indexes])
         self.mark_peak()
@@ -1351,24 +1462,62 @@ window.mainloop()
 # - Fixed: an error when drawing could have prevented STOP and QUIT from working.
 # - Simulation: a new FFT every 0.1 seconds (UPDATE_INTERVAL). One of today's revisions had left it in
 #   1 second and the plot looked slow. It does not affect the real meter.
-# - The simulation has 1023 bins. The last 273 are made up noise, because the test file has 750.
+# - The simulation also has every bin. The ones above 750 are made up noise, because the test file has 750.
 #
-# FFT BINS READ WITH EACH FREQUENCY. Every bin is 20 Hz wide, so the last one is at bins x 20 Hz.
-#    Frequency    Before              Quick               Complete
-#       20 Hz    1023, 20460 Hz       260,  5200 Hz      1023, 20460 Hz
-#       40 Hz    1023, 20460 Hz       260,  5200 Hz      1023, 20460 Hz
-#       60 Hz     833, 16660 Hz       260,  5200 Hz      1023, 20460 Hz
-#       80 Hz    1023, 20460 Hz       260,  5200 Hz      1023, 20460 Hz
-#      100 Hz    1000, 20000 Hz       260,  5200 Hz      1023, 20460 Hz
-#      120 Hz     833, 16660 Hz       260,  5200 Hz      1023, 20460 Hz
-#      200 Hz    1000, 20000 Hz       260,  5200 Hz      1023, 20460 Hz
-#      500 Hz     900, 18000 Hz       260,  5200 Hz      1023, 20460 Hz
-#     1000 Hz     750, 15000 Hz       260,  5200 Hz      1023, 20460 Hz
-#     2000 Hz    not available        510, 10200 Hz      1023, 20460 Hz
-#     4500 Hz     733, 14660 Hz      1023, 20460 Hz      1023, 20460 Hz
-#     5000 Hz    not available       1023, 20460 Hz      1023, 20460 Hz
-#    10000 Hz     735, 14700 Hz      1023, 20460 Hz      1023, 20460 Hz
-#    20000 Hz     732, 14640 Hz      1023, 20460 Hz      1023, 20460 Hz
+# CHANGES - 2026-12-18 (after the first tests with the real meter)
+# - Maximum quantity of bins: 1022, up to 20440 Hz. It was 1023, but the meter returned the last one
+#   without a valid value and "Pruning FFT bins" was printed every time.
+# - The time of each step (hours:minutes:seconds.milliseconds) is printed on the terminal, with the
+#   seconds it took, to see where the time goes. Not in simulation.
+# - Confirmed with the meter: 20 Hz bins up to 20 kHz. With 1 kHz, each cycle takes about 17 seconds with
+#   Complete and 7 with Quick. Most of it is the meter sending the bins.
+# - Time of each step with the meter, 1 kHz and Complete: THD 1.6 s, calculating the FFT 1.4 s and receiving
+#   the 1022 bins 13.8 s. So the only way to make it faster is to ask for fewer bins.
+# - New option in FFT size: Audio. It reads every bin from 20 to 1020 Hz, to see mains hum and ripple, and
+#   above that only the harmonics, up to the 20th (AUDIO_LOW and MAX_HARMONICS). With 1 kHz: 2, 3, 4... 20 kHz.
+#   They are 70 bins instead of 1022. Checked with the meter (test_bins.py): one single bin can be read, in
+#   0.032 s, and the 51 from 20 to 1020 Hz take 0.705 s. The first version also read the neighbors of each
+#   harmonic, 108 bins, and each cycle took 4.8 s. Now the neighbors are only read with an external generator.
+#   The harmonics above 1020 Hz are drawn as vertical lines. EXPORT saves the same points of the plot.
+#   Measured with the meter: THD 1.57 s, calculating the FFT 1.35 s and receiving 70 bins 1.33 s. 4.25 s in total.
+# - Audio is the default FFT size.
+# - No wait after the commands that have an answer. The one after the others is COMMAND_WAIT, 0.05 s. It was
+#   tested with 0.02 s: the meter lost commands and stopped answering, so it stays at 0.05.
+# - Confirmed with the meter: if it stops answering, there is an error message after 15 seconds.
+# - 50 Hz added to the SIG-GEN frequencies. Only with it the bins are 50 Hz wide instead of 20, so each
+#   harmonic falls exactly in its bin. Audio: bins 1 to 20. Quick: 110, up to 5500 Hz. Complete: 408,
+#   up to 20400 Hz.
+# - If the highest bin is not the SIG-GEN frequency, there is a warning on the terminal.
+# - Safety: the settings of the generator are sent twice before turning it on, and the command to turn it off is
+#   also sent twice. If the command of the amplitude was lost, the meter would use its own default, 0.5 Vrms.
+#   Asking the meter for them (:OUTP:AMPL?, :OUTP?...) was tried and removed: the real meter then stopped
+#   answering in the next measurement.
+# - Fixed: with Audio and an external generator, the measurement ended with an error if there was no signal.
+# - Fixed: the peak of the fundamental was not marked with 20 and 50 Hz, because it is in the first bin.
+# - bin_to_freq_mid() and its constants removed. They were not used any longer.
+# - Help updated with all of the above.
+#
+# BINS READ WITH EACH FREQUENCY, and the frequency of the last one. Bins are 20 Hz wide (50 Hz wide with 50 Hz).
+# Audio: every bin up to 1020 Hz plus the harmonics above it, with the internal generator.
+#    Frequency     Originally        Audio             Quick             Complete
+#       20 Hz    1023, 20460 Hz      51,  1020 Hz     260,  5200 Hz    1022, 20440 Hz
+#       40 Hz    1023, 20460 Hz      51,  1020 Hz     260,  5200 Hz    1022, 20440 Hz
+#       50 Hz    not available       20,  1000 Hz     110,  5500 Hz     408, 20400 Hz
+#       60 Hz     833, 16660 Hz      54,  1200 Hz     260,  5200 Hz    1022, 20440 Hz
+#       80 Hz    1023, 20460 Hz      59,  1600 Hz     260,  5200 Hz    1022, 20440 Hz
+#      100 Hz    1000, 20000 Hz      61,  2000 Hz     260,  5200 Hz    1022, 20440 Hz
+#      120 Hz     833, 16660 Hz      63,  2400 Hz     260,  5200 Hz    1022, 20440 Hz
+#      200 Hz    1000, 20000 Hz      66,  4000 Hz     260,  5200 Hz    1022, 20440 Hz
+#      500 Hz     900, 18000 Hz      69, 10000 Hz     260,  5200 Hz    1022, 20440 Hz
+#     1000 Hz     750, 15000 Hz      70, 20000 Hz     260,  5200 Hz    1022, 20440 Hz
+#     2000 Hz    not available       61, 20000 Hz     510, 10200 Hz    1022, 20440 Hz
+#     4500 Hz     733, 14660 Hz      55, 18000 Hz    1022, 20440 Hz    1022, 20440 Hz
+#     5000 Hz    not available       55, 20000 Hz    1022, 20440 Hz    1022, 20440 Hz
+#    10000 Hz     735, 14700 Hz      53, 20000 Hz    1022, 20440 Hz    1022, 20440 Hz
+#    20000 Hz     732, 14640 Hz      52, 20000 Hz    1022, 20440 Hz    1022, 20440 Hz
 #
 # PENDING
-# - Not tested yet with the real meter, only with a simulated one.
+# - Compare Audio with Complete on the real meter: the levels have to be the same.
+# - Check 50 Hz on the real meter: the highest peak has to be at 50 Hz, without the warning.
+# - Confirm with the real meter that STOP and QUIT turn the generator off during a measurement.
+# - Find out why the meter stops answering after asking for the settings of the generator.
