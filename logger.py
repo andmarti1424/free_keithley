@@ -4,7 +4,7 @@
 #Detailed list of changes at the end of this file
 
 # settings
-SIM = 0 # do not interact with equipment, just sim data
+SIM = 1 # do not interact with equipment, just sim data
 DEBUG = 0 # print debug data on terminal
 DISPLAY = 0 # display on or off
 WINDOW_TIME = 3000 # in ms

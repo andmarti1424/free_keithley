@@ -1,4 +1,6 @@
 # some config
+PORT_LINUX = '/dev/ttyUSB0'
+PORT_WINDOWS = 'COM3' # see the number in the Device Manager, Ports (COM & LPT)
 SIM = 1
 DEBUG = 1
 DISPLAY = 0 # display on or off
@@ -9,26 +11,143 @@ DEFAULT_POINTS = 40
 DEFAULT_LOAD_IMPEDANCE = 8
 DEFAULT_MAXY = 5 # default max value for Y axis in %
 DEFAULT_FREQ = 1000
+DEFAULT_MAX_THD = 10 # in %. The sweep stops if the measured value is higher
+SETTLE_TIME = 0.3 # in seconds, between changing the amplitude and measuring, so the amplifier can settle
+MAX_VIN = 2 # in Vrms. Safety limit for the output of the generator
+VPP_PER_VRMS = 2 * 2 ** 0.5 # only for a sine wave
+MAX_POINTS = 500
+OVERFLOW = 9e37 # the meter sends 9.9e37 when it has no valid value
+SIM_INTERVAL = 0.1 # in seconds, time between simulated measurements. Only used on sim.
+POLL_TIME = 50 # in ms. How often the window looks for new results
+COMMAND_WAIT = 0.05 # in seconds, after each command that has no answer, so the meter does not lose the next one.
+                    # Do not lower it: with 0.02 the real meter lost commands and stopped answering
+# max time without receiving anything from the meter, in seconds
+TIMEOUT_CONNECT = 5
+TIMEOUT = 15
 
 #TODO:
-#add validations of user input
-#add protection (max THD value)
 #test case in which you change points in range between two different measurements
 
 #SOURCE:
 #https://download.tek.com/manual/2015-900-01(F-Aug2003)(User).pdf
 
 import numpy as np
-import matplotlib.pyplot as plt
 import pandas as pd
-from math import log10
 import serial
+from serial.tools import list_ports
 import time
+import sys
+import errno
+import queue
+import threading
+import traceback
 from tkinter import *
-from tkinter import messagebox
+from tkinter import ttk
+from tkinter import messagebox, filedialog
 from matplotlib.figure import Figure
-from matplotlib.ticker import AutoMinorLocator
+from matplotlib.ticker import AutoMinorLocator, LogLocator, MaxNLocator, NullFormatter
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+
+PORT = PORT_WINDOWS if sys.platform == 'win32' else PORT_LINUX
+
+HELP_TEXT = """\
+WHAT IT DOES
+------------
+Measures the distortion of an amplifier at different output powers.
+The internal generator of the Keithley 2015 feeds the amplifier with a
+sine wave that rises in steps, from the min to the max input signal. At
+each step it waits 0.3 seconds for the amplifier to settle, and then the
+meter reads the distortion and the voltage on the load:
+
+   power = output Vrms ^ 2 / load impedance
+
+CONNECTIONS
+-----------
+- Generator output (CH1) to the input of the amplifier.
+- Meter input to the load resistor, at the output of the amplifier.
+- RS-232 at 19200 baud, terminator CR, flow control NONE.
+- Never connect the output of the amplifier without its load.
+
+FIELDS
+------
+- Measure: THD only adds the harmonics. THD+N adds everything that is not
+  the fundamental: harmonics, hum and noise. At low power the noise is
+  larger compared with the signal, so THD+N rises there.
+- load impedance: value of the load resistor. Each curve keeps the
+  impedance it was measured with.
+- min / max input signal: range of the generator, in Vrms or Vpp. The
+  unit is the same for both fields. The maximum allowed is 2 Vrms
+  (5.657 Vpp). Start low with an amplifier that you do not know.
+- points in input range: quantity of steps, equally spaced in voltage.
+- input signal freq.: from 10 to 20000 Hz.
+- number of harmonics: highest harmonic included in THD, from 2 to 64.
+  It has no effect in THD+N.
+- max value in Y axis: only changes the plot, not the measurement.
+- stop if THD exceeds: safety limit. If a point is above it, the sweep
+  ends and the generator is turned off. The points already measured are
+  kept, including that one. It applies to the type selected: THD or
+  THD+N.
+
+  The limit acts after each reading is complete, not instantly. Use many
+  points, so each step is small.
+
+BUTTONS
+-------
+- QUIT: turns the generator off and exits. The X does the same.
+- RUN: checks the fields, connects to the meter and starts the sweep.
+- ABORT: interrupts the sweep and turns the generator off. Its points are
+  discarded. The drawing stays until the next RUN.
+- CLEAR: deletes all the curves.
+- EXPORT: saves all the curves in a CSV file. Columns: id (number of the
+  curve, as in the legend), vin and vout in Vrms, thd in % and impedance
+  in ohms.
+
+PLOT
+----
+- Up to 4 curves can be compared. After that, use CLEAR.
+- The curve is read in the three axes: below, the power; to the right, the
+  distortion; and to the left, in green, the input signal in Vrms. From any
+  place of the curve, go straight down, right and left.
+- So the numbers of the left axis are not equally spaced: each one is at the
+  height where the curve has that input signal.
+- With several curves, the left axis is the one of the last curve. To see
+  the input signal of the others, use the mouse.
+- If the distortion falls before it rises, as THD+N does with low signals
+  because of the noise, the left axis only shows the part where it rises.
+- All the curves have the same input signal: after the first one, its min
+  and max can not be changed. CLEAR enables them again.
+- The legend shows the number of each curve, and what it was measured
+  with: THD or THD+N, load impedance and frequency.
+- The power axis adjusts itself to all the curves while measuring.
+- Move the mouse over the plot, when it is not measuring, to see the input
+  signal, the power and the distortion of the closest measured point of the
+  last curve. Of the other curves, it shows the point with the closest input
+  signal.
+
+MESSAGES
+--------
+- "The generator could not be turned off": the meter did not confirm it.
+  Turn it off on the meter before touching the amplifier.
+- "No answer from the meter": nothing arrived in 15 seconds.
+
+CHECKS ON THE BOTTOM RIGHT
+--------------------------
+- debug: prints on the terminal what is sent to and received from the meter.
+- VFD display: turns the display of the meter on or off. It is always
+  turned back on when exiting.
+
+SETTINGS
+--------
+At the top of the program: serial port (PORT_LINUX and PORT_WINDOWS),
+SETTLE_TIME, the wait before each measurement, and SIM = 1 to try the
+program without the meter, with a simulated amplifier of about 10 W.
+"""
+
+class KeithleyTimeout(Exception):
+    """The meter did not answer in time"""
+
+class Stopped(Exception):
+    """ABORT was clicked during a measurement"""
 
 class mclass:
 
@@ -36,122 +155,86 @@ class mclass:
         self.ser = serial.Serial()
         self.window = window
         self.plots = 0 # number of plots done. can be up to 4
-        self.abort = 0
+        self.types = [] # type of each curve: THD or THD+N
+        self.lines = [] # one line for each curve
+        self.aborted_line = None # drawing of an aborted sweep. It stays until the next RUN
+        self.help_window = None
+
+        self.running = False            # a sweep is in progress
+        self.closing = False            # the window was closed while measuring
+        self.connected = False
+        self.worker = None              # measuring thread, the only one that uses the port while running
+        self.stop_event = threading.Event()
+        self.abortable = False          # True while ABORT can interrupt the communication
+        self.completed = False          # the sweep reached its last point, or the limit of THD
+        self.limit_text = None          # why the sweep stopped, if it was because of the limit of THD
+        self.results = queue.Queue()    # thread -> window: measurements
+        self.cmd_queue = queue.Queue()  # window -> thread: commands to send between measurements
+        self.worker_error = None        # (title, message) if the thread ended because of an error
+        self.siggen_maybe_on = False    # the generator could not be turned off
 
         # setup UI
         self.colors=['whitesmoke', 'crimson', 'deepskyblue', 'limegreen']
-        self.colors_det=['whitesmoke', 'crimson', 'blue', 'darkgreen']
+        self.colors_det=['#606060', 'crimson', 'blue', 'darkgreen']
         self.str_title = StringVar()
         #self.window['bg'] = 'silver'
 
-        # TYPE OF MEASUREMENT radio button
-        self.lbl_harm_qty = Label(window, text = "Measure:", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_harm_qty.place(x = 40, y = 123)
-        self.str_measurement_type = StringVar()
-        self.rad_var = IntVar()
-        self.rad_values = ["THD", "THD+N"]
-        self.rad_thd = Radiobutton(window, variable=self.rad_var, text=self.rad_values[0], value=0, font=('Courier New', 18), command=self.change_measurement_type, background=self.window['bg'])
-        self.rad_thd.place(x = 244, y = 103)
-        self.rad_thdn = Radiobutton(window, variable=self.rad_var, text=self.rad_values[1], value=1, font=('Courier New', 18), command=self.change_measurement_type, background=self.window['bg'])
-        self.rad_thdn.place(x = 244, y = 140)
-        self.rad_thdn.invoke()
-        self.rad_thdn.select()
-
         # title
-        self.str_title.set("Keithley 2015 - %s vs Power" % self.rad_values[0])
         self.lbl_title = Label(window, textvariable=self.str_title, fg='#1C5AAC', font=('Courier New', 24, 'bold'), background=self.window['bg'])
-        self.lbl_title.pack(ipady=15, expand=False, side=TOP)
+        self.lbl_title.pack(ipady=10, expand=False, side=TOP)
 
-        # load impedance
-        self.lbl_load_impedance = Label(window, text="load impedance", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_load_impedance.place(x = 40, y = 203)
-        self.lbl_load_impedance = Label(window, text="ohms", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_load_impedance.place(x = 445, y = 203)
-        self.str_load_impedance = StringVar()
-        self.str_load_impedance.set(DEFAULT_LOAD_IMPEDANCE)
-        self.etr_load_impedance = Entry(window, textvariable=self.str_load_impedance, font=('Courier New', 18), width=6)
-        self.etr_load_impedance.place(x = 350, y = 200)
+        # footer: buttons on the left, checks on the right. It is packed before the plot, so it is always visible
+        footer = Frame(window, background=self.window['bg'])
+        footer.pack(side=BOTTOM, fill=X, padx=10, pady=10)
+        # fields on the left, and the plot uses the rest
+        self.panel = Frame(window, background=self.window['bg'])
+        self.panel.pack(side=LEFT, fill=Y, padx=(30, 0))
+
+        # TYPE OF MEASUREMENT radio button
+        self.lbl_measure = Label(self.panel, text = "Measure:", font=('Courier New', 18), background=self.window['bg'])
+        self.lbl_measure.grid(row=0, column=0, sticky='w')
+        self.rad_var = IntVar()
+        self.rad_var.set(1)
+        self.rad_values = ["THD", "THD+N"]
+        fr = Frame(self.panel, background=self.window['bg'])
+        fr.grid(row=0, column=1, columnspan=2, sticky='w')
+        self.rad_thd = Radiobutton(fr, variable=self.rad_var, text=self.rad_values[0], value=0, font=('Courier New', 18), command=self.change_measurement_type, background=self.window['bg'], highlightthickness=0)
+        self.rad_thd.pack(anchor='w')
+        self.rad_thdn = Radiobutton(fr, variable=self.rad_var, text=self.rad_values[1], value=1, font=('Courier New', 18), command=self.change_measurement_type, background=self.window['bg'], highlightthickness=0)
+        self.rad_thdn.pack(anchor='w')
+
+        # unit of min and max input signal. It is the same for both, so changing one combo changes the other
+        self.vin_unit = 'Vrms' # unit of the values now in the entries
+        self.str_vin_unit = StringVar()
+        self.str_vin_unit.set(self.vin_unit)
+
+        # fields. Each one creates its variable (str_...) and its entry (etr_...)
+        self.add_field(1, 'load_impedance', "load impedance", DEFAULT_LOAD_IMPEDANCE, "ohms")
+        self.add_field(2, 'vin_min', "min input signal", DEFAULT_VIN_MIN)
+        self.cmb_vin_min_unit = self.add_vin_unit(2)
+        self.add_field(3, 'vin_max', "max input signal", DEFAULT_VIN_MAX)
+        self.cmb_vin_max_unit = self.add_vin_unit(3)
+        self.add_field(4, 'points', "points in input range", DEFAULT_POINTS)
+        self.add_field(5, 'freq', "input signal freq.", DEFAULT_FREQ, "Hz")
+        self.add_field(6, 'harm_qty', "number of harmonics", DEFAULT_QTY_HARM)
+        self.add_field(7, 'maxy', "max value in Y axis", DEFAULT_MAXY, "%")
+        self.add_field(8, 'max_thd', "stop if THD exceeds", DEFAULT_MAX_THD, "%")
         self.etr_load_impedance.focus_set()
-        self.etr_load_impedance.icursor(1)
-
-        # min input signal voltage
-        self.lbl_vin_min = Label(window, text="min input signal", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_vin_min.place(x = 40, y = 263)
-        self.lbl_vin_min = Label(window, text="Vrms", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_vin_min.place(x = 445, y = 263)
-        self.str_vin_min = StringVar()
-        self.str_vin_min.set(DEFAULT_VIN_MIN)
-        self.etr_vin_min = Entry(window, textvariable=self.str_vin_min, font=('Courier New', 18), width=6)
-        self.etr_vin_min.place(x = 350, y = 260)
-        self.etr_vin_min.icursor(1)
-
-        # min input signal voltage
-        self.lbl_vin_max = Label(window, text="max input signal", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_vin_max.place(x = 40, y = 323)
-        self.lbl_vin_max = Label(window, text="Vrms", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_vin_max.place(x = 445, y = 323)
-        self.str_vin_max = StringVar()
-        self.str_vin_max.set(DEFAULT_VIN_MAX)
-        self.etr_vin_max = Entry(window, textvariable=self.str_vin_max, font=('Courier New', 18), width=6)
-        self.etr_vin_max.place(x = 350, y = 320)
-        self.etr_vin_max.icursor(1)
-
-        # points in input range
-        self.lbl_points = Label(window, text="points in input range", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_points.place(x = 40, y = 383)
-        self.str_points = StringVar()
-        self.str_points.set(DEFAULT_POINTS)
-        self.etr_points = Entry(window, textvariable=self.str_points, font=('Courier New', 18), width=6)
-        self.etr_points.place(x = 350, y = 380)
-        self.etr_points.icursor(1)
-
-        # frequency
-        self.lbl_freq = Label(window, text="input signal freq.", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_freq.place(x = 40, y = 443)
-        self.lbl_freq = Label(window, text="Hz", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_freq.place(x = 445, y = 443)
-        self.str_freq = StringVar()
-        self.str_freq.set(DEFAULT_FREQ)
-        self.etr_freq = Entry(window, textvariable=self.str_freq, font=('Courier New', 18), width=6)
-        self.etr_freq.place(x = 350, y = 440)
-        self.etr_freq.icursor(1)
-
-        # number of harmonics
-        self.lbl_harm_qty = Label(window, text="number of harmonics", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_harm_qty.place(x = 40, y = 503)
-        self.str_harm_qty = StringVar()
-        self.str_harm_qty.set(DEFAULT_QTY_HARM)
-        self.etr_harm_qty = Entry(window, textvariable=self.str_harm_qty, font=('Courier New', 18), width=6)
-        self.etr_harm_qty.place(x = 350, y = 500)
-        self.etr_harm_qty.icursor(1)
-
-        # y max
-        self.lbl_maxy = Label(window, text="max value in Y axis", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_maxy.place(x = 40, y = 563)
-        self.lbl_maxy = Label(window, text="%", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_maxy.place(x = 445, y = 563)
-        self.str_maxy = StringVar()
-        self.str_maxy.set(DEFAULT_MAXY)
-        self.etr_maxy = Entry(window, textvariable=self.str_maxy, font=('Courier New', 18), width=6)
-        self.etr_maxy.place(x = 350, y = 560)
-        self.etr_maxy.icursor(1)
 
         # details - input sweep
         self.str_details = StringVar()
-        self.lbl_details = Label(window, textvariable=self.str_details, font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_details.place(x = 40, y = 950)
+        self.lbl_details = Label(self.panel, textvariable=self.str_details, font=('Courier New', 18), wraplength=460, justify='left', background=self.window['bg'])
+        self.lbl_details.grid(row=9, column=0, columnspan=3, sticky='w', pady=(15, 0))
 
         # coordinates
-        self.txt_coordinates = Text(bd=0, bg=window['bg'], height=6, wrap="none", state="normal", font=('Courier New', 18, ''), background=self.window['bg'])
-        self.txt_coordinates.place(x = 750, y = 900)
+        self.txt_coordinates = Text(window, bd=0, height=5, width=20, wrap="none", state="disabled", font=('Courier New', 18 if window.winfo_screenwidth() >= 1600 else 14), background=self.window['bg'])
+        self.txt_coordinates.pack(side=BOTTOM, fill=X, padx=(90, 10))
         self.txt_coordinates.config(highlightthickness = 0, borderwidth=0)
-        for c in self.colors:
-            self.txt_coordinates.tag_configure(c, foreground=c)
         for d in self.colors_det:
-            self.txt_coordinates.tag_configure(d, foreground=d, font=('Courier New', 20, ''))
+            self.txt_coordinates.tag_configure(d, foreground=d)
 
         # VFD display
-        fm = Frame(window)
+        fm = Frame(footer, background=self.window['bg'])
         self.lbl_display = Label(fm, text="VFD display", font=('Courier New', 12), wraplength=150, justify='left', background=self.window['bg'])
         self.chk_display_var = IntVar()
         self.chk_display = Checkbutton(fm, variable=self.chk_display_var, onvalue = 1, offvalue = 0, height=1, width = 1, font=('Courier New', 12), command=self.chk_display_click, background=self.window['bg'])
@@ -165,102 +248,248 @@ class mclass:
         if DEBUG: self.chk_debug.select()
         self.chk_debug.pack(side=RIGHT)
         self.lbl_debug.pack(side=RIGHT)
-        fm.pack(side=BOTTOM, anchor="se", padx=10, pady=20)
+        fm.pack(side=RIGHT)
 
         # buttons
-        self.but_quit = Button(window, text="QUIT", command=self.quit, font=('Courier New', 18))
-        self.but_quit.place(x=40, y=680)
-        self.but_start = Button(window, text=" RUN ", command=self.change_state, font=('Courier New', 18))
-        self.but_start.place(x=160, y=680)
-        self.but_clear = Button(window, text="CLEAR", command=self.clear, font=('Courier New', 18))
-        self.but_clear.place(x=293, y=680)
-        self.but_export = Button(window, text="EXPORT", command=self.export, font=('Courier New', 18))
-        self.but_export.place(x=420, y=680)
+        self.but_quit = Button(footer, text="QUIT", command=self.quit, font=('Courier New', 18))
+        self.but_quit.pack(side=LEFT, padx=(0, 15))
+        self.but_start = Button(footer, text=" RUN ", command=self.change_state, font=('Courier New', 18))
+        self.but_start.pack(side=LEFT, padx=(0, 15))
+        self.but_clear = Button(footer, text="CLEAR", command=self.clear, font=('Courier New', 18))
+        self.but_clear.pack(side=LEFT, padx=(0, 15))
+        self.but_export = Button(footer, text="EXPORT", command=self.export, font=('Courier New', 18))
+        self.but_export.pack(side=LEFT, padx=(0, 15))
+        self.but_help = Canvas(footer, width=36, height=36, highlightthickness=0, cursor='hand2', background=self.window['bg'])
+        self.but_help.create_oval(2, 2, 34, 34, fill='#1C5AAC', outline='')
+        self.but_help.create_text(18, 18, text='?', fill='white', font=('Courier New', 18, 'bold'))
+        self.but_help.bind('<Button-1>', self.show_help)
+        self.but_help.pack(side=LEFT)
+
+        self.plot()
+        self.change_measurement_type() # title and name of the Y axis
         #end of ui
 
 
         self.measurement = pd.DataFrame(columns = ['id', 'vin', 'vout', 'thd', 'impedance'])
-        if SIM:
-            np.random.seed(42) # for data sim
-        else:
-            self.start_serial()
+
+    def add_field(self, row, name, text, default, unit=''):
+        """One row of the panel: name, entry and unit"""
+        Label(self.panel, text=text, font=('Courier New', 18), background=self.window['bg']).grid(row=row, column=0, sticky='w', pady=6)
+        var = StringVar()
+        var.set(default)
+        entry = Entry(self.panel, textvariable=var, font=('Courier New', 18), width=6)
+        entry.grid(row=row, column=1, padx=8)
+        if unit: Label(self.panel, text=unit, font=('Courier New', 18), background=self.window['bg']).grid(row=row, column=2, sticky='w')
+        setattr(self, 'str_' + name, var)
+        setattr(self, 'etr_' + name, entry)
+
+    def add_vin_unit(self, row):
+        combo = ttk.Combobox(self.panel, values=['Vrms', 'Vpp'], textvariable=self.str_vin_unit, font=('Courier New', 18), width=4, state='readonly')
+        combo.grid(row=row, column=2, sticky='w')
+        combo.bind('<<ComboboxSelected>>', self.change_vin_unit)
+        return combo
+
+    def show_help(self, event=None):
+        if self.help_window and self.help_window.winfo_exists():
+            self.help_window.lift()
+            return
+        self.help_window = Toplevel(self.window)
+        self.help_window.title("Help - Keithley 2015 THD vs Power")
+        self.help_window.transient(self.window)
+        txt = Text(self.help_window, font=('Courier New', 12), width=78, height=40, padx=15, pady=15)
+        txt.insert('1.0', HELP_TEXT)
+        txt.config(state='disabled')
+        Button(self.help_window, text="CLOSE", command=self.help_window.destroy, font=('Courier New', 14)).pack(side=BOTTOM, pady=10)
+        bar = Scrollbar(self.help_window, command=txt.yview)
+        bar.pack(side=RIGHT, fill=Y)
+        txt.config(yscrollcommand=bar.set)
+        txt.pack(side=LEFT, fill=BOTH, expand=True)
 
     def start_serial(self):
+        """Open the port and prepare the meter. Returns True if everything went well"""
+        if self.connected: return True
         try:
-            self.ser.port='/dev/ttyUSB0'
+            self.ser.port=PORT
             self.ser.baudrate=19200
-            self.ser.timeout=0
+            self.ser.timeout=0.1 # read() adds the real limit, see TIMEOUT
             self.ser.parity=serial.PARITY_NONE
             self.ser.stopbits=serial.STOPBITS_ONE
             self.ser.bytesize=serial.EIGHTBITS
             self.ser.xonxoff=False
             self.ser.open()
-            if not DISPLAY: self.send_cmd('DISP:ENAB OFF')
-            else: self.send_cmd('DISP:ENAB ON')
             self.send_cmd('*RST')
             self.send_cmd(':INITiate:CONTinuous OFF;:ABORt')
-            self.send_cmd('*OPC?')
-            resp = self.send_cmd('*IDN?')
+            self.send_cmd('*OPC?', TIMEOUT_CONNECT)
+            resp = self.send_cmd('*IDN?', TIMEOUT_CONNECT)
             if DEBUG:
                 print('version: {}'.format(repr(resp)))
-        except:
-            if (not self.ser.isOpen()):
-                print("ERROR opening serial")
-                return -1
+            self.send_cmd(self.display_cmd())
+            self.connected = True
+            return True
+        except KeithleyTimeout as e:
+            title = "No answer from the meter"
+            msg = ("Port %s was opened, but the meter does not answer.\n\nCheck that it is on, that RS-232 is "
+                   "selected, that it is set to 19200 baud and that its terminator is CR.\n\n%s" % (PORT, e))
+        except serial.SerialException as e:
+            title = "Serial port error"
+            # on Windows pyserial leaves errno empty and only gives the cause in the text
+            if e.errno == errno.ENOENT or 'FileNotFoundError' in str(e):
+                ports = ', '.join(p.device for p in list_ports.comports()) or 'none'
+                msg = ("Port %s does not exist.\n\nCheck that the USB-serial adapter is plugged in, and the "
+                       "port set at the top of the program.\n\nPorts found: %s" % (PORT, ports))
+            elif 'PermissionError' in str(e) or e.errno == errno.EBUSY:
+                msg = "Port %s is being used by another program." % PORT
+            elif e.errno == errno.EACCES:
+                msg = ("No permission to use %s.\n\nAdd your user to the group that owns the port "
+                       "(uucp on Arch, dialout on Debian/Ubuntu) and log in again." % PORT)
+            else:
+                msg = "Port %s failed. Was the adapter unplugged?\n\n%s" % (PORT, e)
+        except: # anything else, such as an unreadable answer because of a wrong baud rate
+            title = "Connection error"
+            msg = "%s: %s" % sys.exc_info()[:2]
+        self.close_serial()
+        print("ERROR: %s: %s" % (title, msg))
+        messagebox.showerror(title, msg)
+        return False
+
+    def close_serial(self):
+        """Turn the VFD display back on and close the port"""
+        self.connected = False
+        if not self.ser.is_open: return
+        try:
+            self.send_cmd('DISP:ENAB ON')
+        except (serial.SerialException, OSError) as e:
+            print("Could not turn the display back on:", e)
+        finally:
+            self.ser.close()
 
     def write(self, s, term = '\r'):
         if DEBUG: print('TX >> ', s)
-        self.ser.write(str.encode(s))
-        if term:
-            self.ser.write(b'\r')
+        self.ser.write(str.encode(s + term))
         self.ser.flush()
 
-    def read(self):
-        buf = []
+    def check_stop(self):
+        if self.abortable and self.stop_event.is_set(): raise Stopped()
 
-        while True:
-            c = self.ser.read(1)
-            if c == b'\r':
-                s = b''.join(buf).decode('ascii')
-                if DEBUG: print("RX << ", repr(s))
-                return s.strip()
-            else:
-                buf.append(c)
+    def read(self, timeout):
+        """Read one answer. The limit is the time without receiving anything, not the total time"""
+        buf = bytearray()
+        last = time.monotonic()
+        while not buf.endswith(b'\r'):
+            self.check_stop()
+            # up to the end of the answer, or what arrives in 0.1 seconds
+            data = self.ser.read_until(b'\r', 256)
+            if data:
+                buf += data
+                last = time.monotonic()
+            elif time.monotonic() - last > timeout:
+                raise KeithleyTimeout("Nothing received in %s seconds." % timeout)
+        s = buf.decode('ascii')
+        if DEBUG: print("RX << ", repr(s))
+        return s.strip()
 
-    def send_cmd(self, cmd):
+    def send_cmd(self, cmd, timeout=TIMEOUT):
+        self.check_stop()
+        if '?' in cmd: self.ser.reset_input_buffer() # drop any late answer
         self.write(cmd)
-        time.sleep(0.05)
 
-        if '?' in cmd:
-            response = self.read()
+        if '?' in cmd: # no wait here: the answer already means that the meter is ready
+            response = self.read(timeout)
 
             if ',' in response:
                 response = response.split(',')
 
             return response
         else:
+            time.sleep(COMMAND_WAIT)
             return None
 
+    # the meter only works in Vrms
+    def vin_vrms(self, text):
+        """Value of an input signal entry in Vrms. Raises ValueError if it is not valid"""
+        value = self.number(text)
+        if self.vin_unit == 'Vpp': value /= VPP_PER_VRMS
+        value = round(value, 3)
+        if not 0 < value <= MAX_VIN: raise ValueError("out of limits")
+        return value
+
+    def number(self, text):
+        return float(text.replace(',', '.'))
+
+    def change_vin_unit(self, event=None):
+        """Convert both entries, so the real amplitudes do not change with the unit"""
+        unit = self.str_vin_unit.get()
+        event.widget.selection_clear()
+        if unit == self.vin_unit: return
+        for var in (self.str_vin_min, self.str_vin_max):
+            try:
+                value = self.number(var.get())
+                value = value * VPP_PER_VRMS if unit == 'Vpp' else value / VPP_PER_VRMS
+                var.set('%g' % round(value, 3))
+            except ValueError:
+                pass # not a number: RUN will report it
+        self.vin_unit = unit
+
+    def read_params(self):
+        """Check and collect what the sweep needs, because the thread must not touch the window.
+        Returns None if something is not valid, before sending anything to the meter"""
+        limit = "%g Vrms (%.3f Vpp)" % (MAX_VIN, MAX_VIN * VPP_PER_VRMS)
+        fields = [ # name, title, entry, conversion, condition, what is valid
+            ('impedance', "Load impedance", self.etr_load_impedance, self.number, lambda v: 0 < v <= 10000,
+             "a number greater than 0, up to 10000 ohms"),
+            ('vin_min', "Min input signal", self.etr_vin_min, self.vin_vrms, lambda v: True,
+             "a number greater than 0, up to " + limit),
+            ('vin_max', "Max input signal", self.etr_vin_max, self.vin_vrms, lambda v: True,
+             "a number greater than 0, up to " + limit),
+            ('points', "Points in input range", self.etr_points, int, lambda v: 2 <= v <= MAX_POINTS,
+             "a whole number between 2 and %d" % MAX_POINTS),
+            ('freq', "Input signal frequency", self.etr_freq, self.number, lambda v: 10 <= v <= 20000,
+             "a number between 10 and 20000 Hz"),
+            ('harm', "Number of harmonics", self.etr_harm_qty, int, lambda v: 2 <= v <= 64,
+             "a whole number between 2 and 64"),
+            ('maxy', "Max value in Y axis", self.etr_maxy, self.number, lambda v: 0 < v <= 100,
+             "a number greater than 0, up to 100 %"),
+            ('max_thd', "THD limit", self.etr_max_thd, self.number, lambda v: 0 < v <= 100,
+             "a number greater than 0, up to 100 %"),
+        ]
+        p = {'type': self.rad_values[int(self.rad_var.get())].replace("+", "")}
+        for name, title, entry, convert, valid, text in fields:
+            try:
+                p[name] = convert(entry.get())
+                if not valid(p[name]): raise ValueError("out of limits")
+            except ValueError:
+                messagebox.showerror(title, "%s must be %s." % (title, text))
+                entry.focus_set()
+                return None
+        if p['vin_min'] >= p['vin_max']:
+            messagebox.showerror("Input signal", "The max input signal must be greater than the min input signal.")
+            self.etr_vin_max.focus_set()
+            return None
+        # always the requested quantity of points, and the last one is exactly the max input signal
+        p['vin'] = [round(float(v), 4) for v in np.linspace(p['vin_min'], p['vin_max'], p['points'])]
+        return p
+
     #enable en setup internal SIG GEN
-    def enable_siggen(self):
+    def enable_siggen(self, p):
         if DEBUG: print("Setting up internal SIGGEN")
-        if SIM: return
-        self.send_cmd(':OUTP:IMP HIZ') # set high impedance source
-        self.send_cmd(':OUTP:FREQ ' + self.str_freq.get()) # set frequency in Hz
-        self.send_cmd(':OUTP:CHAN2 ISINE') # select inverted sine
+        # twice before turning it on: if the command of the amplitude was lost, the output could be much higher.
+        # Do not ask the meter for these settings here: it stopped answering the next measurement
+        for i in range(2):
+            self.send_cmd(':OUTP:IMP HIZ') # set high impedance source
+            self.send_cmd(':OUTP:FREQ %g' % p['freq']) # set frequency in Hz
+            self.send_cmd(':OUTP:AMPL %.4f' % p['vin'][0]) # amplitude of the first point, in Vrms
+            self.send_cmd(':OUTP:CHAN2 ISINE') # select inverted sine
 
     def set_siggen_amp(self, amp):
         if DEBUG: print("Setting SIGGEN amplitude to %s" % amp)
-        if not SIM:
-            self.send_cmd(':OUTP:AMPL ' + str(amp)) #;set amplitude in Vrms
-            self.send_cmd(':OUTP ON') #;turn on source
+        self.send_cmd(':OUTP:AMPL %.4f' % amp) #;set amplitude in Vrms
+        self.send_cmd(':OUTP ON') #;turn on source
 
-    def setup_thd_measurement(self):
+    def setup_thd_measurement(self, p):
         if DEBUG: print("setup THD measurement")
-        if SIM: return
         self.send_cmd(':SENS:FUNC \'DIST\'')
-        self.send_cmd(':SENS:DIST:TYPE ' + self.rad_values[int(self.rad_var.get())].replace("+", ""))
-        self.send_cmd(':SENS:DIST:HARM ' + "{0:02d}".format(int(self.str_harm_qty.get())))
+        self.send_cmd(':SENS:DIST:TYPE ' + p['type'])
+        self.send_cmd(':SENS:DIST:HARM ' + "{0:02d}".format(p['harm']))
         self.send_cmd(':UNIT:DIST PERC')
         self.send_cmd(':SENS:DIST:SFIL NONE')
         self.send_cmd(':SENS:DIST:RANG:AUTO ON')
@@ -272,25 +501,44 @@ class mclass:
         res = self.send_cmd(':READ?')
         res = float(format(float(res), '.3f'))
         if DEBUG: print("% dist: " + str(res))
-        #self.dist_perc = format(float(self.send_cmd(':SENS:DIST:THD?')), '.6f')
-        #if DEBUG: print("measured " + self.rad_values[int(self.rad_var.get())] + ": " + self.dist_perc + " %")
         return res
 
     def quit(self):
-        if (not SIM and self.ser.isOpen()):
-            self.ser.close()
-        Tk().quit()
+        """QUIT button and window X"""
+        if self.running:
+            self.closing = True # finish() closes the window when the generator is off
+            self.stop()
+        else:
+            self.close()
+
+    def close(self):
+        self.close_serial()
+        self.window.destroy()
 
     def change_measurement_type(self):
-        self.str_measurement_type.set(self.rad_values[int(self.rad_var.get())])
-        #self.str_title.set("Keithley 2015 - %s vs Power" % self.str_measurement_type.get())
+        self.str_title.set("Keithley 2015 - %s vs Power" % self.rad_values[int(self.rad_var.get())])
+        if not self.types: self.set_ylabel()
+
+    def set_ylabel(self):
+        """Name of what is drawn. Both, if there are curves of THD and of THD+N"""
+        types = sorted(set(self.types)) or [self.rad_values[int(self.rad_var.get())]]
+        self.ax.set_ylabel('%s, %%' % ' / '.join(types), fontsize=20, loc='center')
+        self.canvas.draw_idle()
 
     def export(self):
         if not len(self.measurement):
             messagebox.showerror("Export error", "No data to export")
+            return
+        # it asks before overwriting an existing file
+        name = filedialog.asksaveasfilename(parent=self.window, title="Export", initialfile='thd_power.csv',
+                                            defaultextension='.csv', filetypes=[("CSV file", "*.csv")])
+        if not name: return # cancelled
+        try:
+            self.measurement.to_csv(name, index=False)
+        except OSError as e:
+            messagebox.showerror("Export error", "Could not write the file. Is it open in another program?\n\n%s" % e)
         else:
-            self.measurement.to_csv('thd_power.csv', index=False)
-            messagebox.showinfo("Export", "Export completed - %s" % 'thd_power.csv')
+            messagebox.showinfo("Export", "Export completed - %s" % name)
 
     def clear(self):
         self.txt_coordinates.config(state='normal')
@@ -298,284 +546,421 @@ class mclass:
         self.txt_coordinates.config(state='disabled')
         self.measurement = pd.DataFrame(columns = ['id', 'vin', 'vout', 'thd', 'impedance'])
         self.plots = 0 # number of plots done. can be up to 4
-        self.plot()
+        self.set_controls(True) # the input signal can be changed again
+        self.remove_aborted()
+        for line in self.lines: line.remove()
+        self.lines = []
+        self.types = []
+        self.str_details.set("")
+        self.draw_curves()
+        self.show_legend()
+        self.set_ylabel()
+
+    def remove_aborted(self):
+        """Remove the drawing of an aborted sweep"""
+        if self.aborted_line: self.aborted_line.remove()
+        self.aborted_line = None
 
     def change_state(self):
-        if (self.but_start['text'] == "ABORT"): self.abort = 1
+        if self.running: self.stop()
+        else: self.start()
 
+    def stop(self):
+        self.stop_event.set()
+        # RUN is not available until the thread ends, so there is never more than one
+        self.but_start.config(state = 'disabled')
+        self.str_details.set("aborting...")
+
+    def set_controls(self, enabled):
+        state = 'normal' if enabled else 'disabled'
+        for c in (self.etr_load_impedance, self.etr_points, self.etr_harm_qty,
+                  self.etr_maxy, self.etr_max_thd, self.etr_freq, self.rad_thd, self.rad_thdn, self.but_clear, self.but_export):
+            c.config(state = state)
+        # all the curves must have the same input signal: once there is one, it can not be changed until CLEAR
+        vin = enabled and not self.plots
+        for c in (self.etr_vin_min, self.etr_vin_max):
+            c.config(state = 'normal' if vin else 'disabled')
+        for c in (self.cmb_vin_min_unit, self.cmb_vin_max_unit):
+            c.config(state = 'readonly' if vin else 'disabled')
+
+    def start(self):
         if (self.plots == 4):
             self.str_details.set("Please clear plot before making a new measurement")
             return
+        params = self.read_params()
+        if params is None: return
+        if not SIM and not self.start_serial(): return
 
-        if (self.but_start['text'] == " RUN "):
-            self.etr_load_impedance.config(state = 'disabled')
-            self.etr_vin_min.config(state = 'disabled')
-            self.etr_vin_max.config(state = 'disabled')
-            self.etr_points.config(state = 'disabled')
-            self.etr_harm_qty.config(state = 'disabled')
-            self.etr_maxy.config(state = 'disabled')
-            self.etr_freq.config(state = 'disabled')
-            self.rad_thd.config(state = 'disabled')
-            self.rad_thdn.config(state = 'disabled')
-            self.but_start['text'] = "ABORT"
-            self.but_quit.config(state = 'disabled')
-            self.but_clear.config(state = 'disabled')
-            self.but_export.config(state = 'disabled')
-            self.window.update_idletasks()
+        # add the points of this sweep to the data structure
+        new = pd.DataFrame({'id': float(self.plots), 'vin': params['vin'], 'vout': np.nan, 'thd': np.nan,
+                            'impedance': params['impedance']})
+        self.measurement = pd.concat([self.measurement, new], ignore_index=True) if self.plots else new
 
-            # create data structure
-            if not self.plots: self.measurement = pd.DataFrame(columns = ['id', 'vin', 'vout', 'thd', 'impedance'])
+        # one line for this curve. Each new point is added to it
+        self.remove_aborted()
+        self.types.append(self.rad_values[int(self.rad_var.get())])
+        label = "%d: %s, %g ohms, %g Hz" % (self.plots, self.types[-1], params['impedance'], params['freq'])
+        self.lines += self.ax.plot([], [], color=self.colors[self.plots], label=label)
+        self.lines[-1].points = new.iloc[:0] # nothing measured yet
+        self.draw_curves()
+        self.set_yaxis(params['maxy'])
+        # the input signal is drawn only for the last curve
+        self.set_ylabel()
+        self.show_legend()
 
+        self.running = True
+        self.but_start['text'] = "ABORT"
+        self.set_controls(False)
+        self.completed = False
+        self.limit_text = None
+        self.worker_error = None
+        self.siggen_maybe_on = False
+        self.results = queue.Queue()
+        self.cmd_queue = queue.Queue()
+        self.stop_event.clear()
+        self.worker = threading.Thread(target=self.measure_loop, args=(params,), daemon=True)
+        self.worker.start()
+        self.poll()
 
-            #-----------------------------------------------------
-            # to get rid of concating to empty dataframe A
-            #FIXME THIS HACK
-            self.measurement = self.measurement._append({'id': -1, 'vin': -1, 'vout': -1, 'thd': -1, 'impedance': -1}, ignore_index=True)
-            #-----------------------------------------------------
+    def poll(self):
+        """Runs every POLL_TIME ms while measuring. Only redraws if there is something new"""
+        finished = not self.worker.is_alive() # check before emptying the queue, so nothing is lost
+        try:
+            while not self.results.empty(): self.show_result(*self.results.get())
+        except Exception:
+            traceback.print_exc() # an error when drawing must not prevent ABORT and QUIT from working
+        if finished: self.finish()
+        else: self.window.after(POLL_TIME, self.poll)
 
-            vin_min = float(self.str_vin_min.get())
-            vin_max = float(self.str_vin_max.get())
-            step =  round((vin_max - vin_min) / (float(self.etr_points.get())-1), 4)
-            #print(vin_min)
-            #print(vin_max)
-            #print(step, "\n----\n")
+    def show_result(self, vin, vout=None, thd=None):
+        if vout is None: # the point is going to be measured
+            if not self.stop_event.is_set(): self.str_details.set("Measuring THD at " + format(vin, ".4f") + " Vrms input")
+            return
+        # save measured data
+        cond = (self.measurement['id'] == self.plots) & (self.measurement['vin'] == vin)
+        self.measurement.loc[cond, 'vout'] = vout
+        self.measurement.loc[cond, 'thd'] = thd
+        df = self.measurement.loc[self.measurement['id'] == self.plots]
+        self.lines[-1].points = df.dropna(subset=['thd'])
+        self.draw_curves()
 
-            #for each input signal we add it to dest data structure
-            for n in np.arange(vin_min, vin_max + step, step):
-                 self.measurement = pd.concat([self.measurement, pd.DataFrame({'vin' : [round(n, 4)]})], ignore_index=True)
+    def finish(self):
+        """The thread has ended: last point measured, ABORT, window closed or an error"""
+        self.running = False
+        self.but_start.config(text = " RUN ", state = 'normal')
+        if self.completed: self.plots += 1
+        self.set_controls(True)
+        if self.completed:
+            # if it stopped because of the limit of THD, remove the points that were not measured
+            self.measurement = self.measurement.dropna(subset=['thd']).reset_index(drop=True)
+            self.str_details.set(self.limit_text or "DONE")
+        else:
+            # remove points from aborted measurements
+            self.measurement = self.measurement.loc[self.measurement['id'] != self.plots].reset_index(drop=True)
+            self.aborted_line = self.lines.pop()
+            self.types.pop()
+            self.str_details.set("ABORTED")
+        if DEBUG: print(self.measurement)
 
-            #-----------------------------------------------------
-            #FIXME THIS HACK
-            # to get rid of concating to empty dataframe B
-            self.measurement.drop(self.measurement[self.measurement['id'] == -1].index, inplace = True)
-            #-----------------------------------------------------
+        if self.worker_error or self.siggen_maybe_on:
+            self.close_serial() # next RUN connects again
+        elif not self.closing:
+            self.chk_display_click() # in case VFD display was changed while stopping
+        if self.siggen_maybe_on:
+            messagebox.showwarning("SIG-GEN", "The generator could not be turned off and may still be ON.\n\n"
+                                   "Turn it off on the meter before touching the amplifier.")
+        if self.worker_error and not self.closing:
+            messagebox.showerror(*self.worker_error)
+        if self.closing: self.close()
 
-
-            #fill load impedance in case we change impedance between plots
-            #self.measurement['impedance'].fillna(int(self.str_load_impedance.get()), inplace=True)
-            self.measurement['impedance'] = int(self.str_load_impedance.get())
-
-            #fill empty values of id with self.plots
-            self.measurement['id'] = self.measurement['id'].astype(float)
-            self.measurement.fillna({'id': self.plots}, inplace=True)
-
-            # enable siggen
-            self.enable_siggen()
-
-            # setup equipment for measurement THD
-            self.setup_thd_measurement()
-
-            if not self.plots: self.plot(0)
-
-            #if DEBUG: print(self.measurement)
-            #time.sleep(20)
-
-            # for each input signal, measure THD, save it in data structure and plot
-            sm = self.measurement.loc[(self.measurement['id'] == self.plots)]
-            for vin, row in sm.iterrows():
-                if self.abort:
-                    # remove points from aborted measurements
-                    cond = (self.measurement['id'] == self.plots)
-                    self.measurement.loc[cond, 'vin'] = float(0)
-                    self.measurement.loc[cond, 'thd'] = float(0)
-                    self.measurement.loc[cond, 'vout'] = float(0)
-                    #print(self.measurement)
-                    self.str_details.set("ABORTED")
-                    self.but_start['text'] = " RUN "
-                    self.abort = 0
-                    self.etr_load_impedance.config(state = 'normal')
-                    self.etr_vin_min.config(state = 'normal')
-                    self.etr_vin_max.config(state = 'normal')
-                    self.etr_points.config(state = 'normal')
-                    self.etr_harm_qty.config(state = 'normal')
-                    self.etr_maxy.config(state = 'normal')
-                    self.rad_thd.config(state = 'normal')
-                    self.rad_thdn.config(state = 'normal')
-                    self.etr_freq.config(state = 'normal')
-                    self.but_quit.config(state = 'normal')
-                    self.but_clear.config(state = 'normal')
-                    self.but_export.config(state = 'normal')
-                    return
-
-                self.str_details.set("Measuring THD at " + format(sm['vin'][vin], ".4f") + " Vrms input")
-
-                if DEBUG: print("Measuring THD at " , format(sm['vin'][vin], ".4f") , " Vrms input")
-
-                if SIM:
-                    value = 0.4
-                    if sm['thd'].notnull()[vin] and vin > 0: value = sm['thd'][vin]
-                    value = value + np.random.uniform(-0.2, 0.8)
-                    if value < 0: value = 0.4
-                    vout = (sm['vin'][vin] * 2.5) ** 2
-                else:
-                    self.set_siggen_amp(sm['vin'][vin])
-
-                    #get thd in %
-                    value = self.measure_thd()
-
-                    #get vout in Vrms
-                    vout = self.send_cmd(':SENS:DIST:RMS?')
-                    vout = float(format(float(vout), '.6f'))
-
-                # save measured data
-                cond = (self.measurement['id'] == self.plots) & (self.measurement['vin'] == sm['vin'][vin])
-                self.measurement.loc[cond, 'vout'] = vout
-                self.measurement.loc[cond, 'thd'] = value
-
-                #replot
-                self.replot()
-
-            if DEBUG: print(self.measurement)
-            #time.sleep(20)
-
-            self.plots += 1
-            self.but_start['text'] = " RUN "
-            self.str_details.set("DONE")
-            self.rad_thd.config(state = 'normal')
-            self.rad_thdn.config(state = 'normal')
-            self.etr_load_impedance.config(state = 'normal')
-            self.etr_vin_min.config(state = 'normal')
-            self.etr_vin_max.config(state = 'normal')
-            self.etr_points.config(state = 'normal')
-            self.etr_harm_qty.config(state = 'normal')
-            self.etr_maxy.config(state = 'normal')
-            self.etr_freq.config(state = 'normal')
-            self.but_quit.config(state = 'normal')
-            self.but_clear.config(state = 'normal')
-            self.but_export.config(state = 'normal')
-
-            if DEBUG: print("DONE")
-
+    #### measuring thread. It must never touch the window
+    def measure_loop(self, p):
+        try:
+            self.abortable = True
             if not SIM:
-                if DEBUG: print("Turning off SIGGEN")
-                self.send_cmd(':OUTP OFF') #;turn off source
+                self.enable_siggen(p)
+                self.setup_thd_measurement(p)
+            else:
+                # simulated amplifier. It changes a little in each sweep, so the curves are different
+                gain = 8 * np.random.uniform(0.85, 1.15)
+                clip = 9 * np.random.uniform(0.85, 1.1) # output Vrms where it clips. 9 Vrms are 10 W with 8 ohms
+                slope = 0.25 * np.random.uniform(0.7, 1.5) # how fast THD rises before clipping
+            # for each input signal, measure THD and send it to the window
+            for vin in p['vin']:
+                while not self.cmd_queue.empty(): self.send_cmd(self.cmd_queue.get())
+                self.results.put((vin,))
+                if DEBUG: print("Measuring THD at " , format(vin, ".4f") , " Vrms input")
+                if SIM:
+                    if self.stop_event.wait(SIM_INTERVAL): raise Stopped()
+                    ideal = vin * gain
+                    vout = ideal / (1 + (ideal / clip) ** 8) ** (1 / 8)
+                    # THD rises slowly with the level, and fast when it clips. Plus a small random variation
+                    thd = (0.2 + slope * vout + 8 * (ideal / vout - 1)) * np.random.uniform(0.98, 1.02)
+                else:
+                    self.set_siggen_amp(vin)
+                    if self.stop_event.wait(SETTLE_TIME): raise Stopped()
+                    #get thd in %
+                    thd = self.measure_thd()
+                    #get vout in Vrms
+                    vout = float(format(float(self.send_cmd(':SENS:DIST:RMS?')), '.6f'))
+                self.results.put((vin, vout, thd))
+                if not thd <= p['max_thd']: # safety limit. The generator is turned off below, in release_meter()
+                    value = "overflow" if thd >= OVERFLOW else "%.2f %%" % thd
+                    self.limit_text = "STOPPED: THD %s at %.3f Vrms" % (value, vin)
+                    break
+            self.completed = True
+        except Stopped:
+            pass
+        except KeithleyTimeout as e:
+            self.worker_error = ("No answer from the meter", "The meter stopped answering.\n\n%s" % e)
+        except (serial.SerialException, OSError) as e:
+            self.worker_error = ("Serial port error", "Connection lost. Was the adapter unplugged?\n\n%s" % e)
+        except (ValueError, TypeError) as e:
+            self.worker_error = ("Invalid answer", "The meter sent something unexpected.\n\n%s" % e)
+        except:
+            self.worker_error = ("Unexpected error", "%s: %s" % sys.exc_info()[:2])
+            traceback.print_exc()
+        finally:
+            self.abortable = False
+            if not SIM: self.release_meter()
 
-    def replot(self):
-        #self.fig.tight_layout()
-        #self.fig.tight_layout(rect=[0.08, 0.08, 0.95, 0.95])
-        self.fig.tight_layout(rect=[0, 0, 0.95, 1])
-        ax = self.fig.get_axes()[0]
-#        #ax.clear()         # clear axes from previous plot !!!!
-#        #plt.rcParams['toolbar'] = 'None'
-#        ax.tick_params(labeltop=False, labelright=True, labelsize=14)
-#        #ax.set(xscale="log")
-#        #ax.set_facecolor('xkcd:black')
-#        #ax.set_xlabel('frequency, Hz', fontsize=20, loc='center')
-#        ax.set_ylabel('%s, %%' % self.str_measurement_type.get(), fontsize=20, loc='center')
-#        #ax.grid(which="both", axis='both', color='slategray', linestyle='--', linewidth=0.7)
-#        #ax.minorticks_on()
-#        #ax.set_xticks([20,50,100,200,500,1000,2000,5000,10000,20000], ["20", "50", "100", "200", "500", "1K", "2K", "5K", "10K", "20K"])
-#        #ax.set_xlim([20, 20000])
-        #ax.yaxis.set_ticks(np.arange(0, float(self.str_maxy.get()), 0.5), fontsize=20, visible=True) # la escala del eje Y cada 0.5 entre 0 y 5
-        ax.yaxis.set_ticks(np.arange(0, float(self.str_maxy.get()), 0.5)) # la escala del eje Y cada 0.5 entre 0 y 5
-#        #ax.yaxis.set_minor_locator(AutoMinorLocator())
-#        #ax.tick_params(axis='y', which='minor', length=6, width='1', left='true', right='true')
-        ax.set_ylim([0, float(self.str_maxy.get())])
+    def release_meter(self):
+        """Interrupt whatever the meter is doing and turn the generator off"""
+        if DEBUG: print("Turning off SIGGEN")
+        try:
+            self.ser.write(b'\x18') # ^X: clears any pending operation and output (user's manual, RS-232)
+            self.ser.flush()
+            limit = time.monotonic() + TIMEOUT
+            while self.ser.read(256) and time.monotonic() < limit: pass # wait until it stops sending
+            self.send_cmd(':ABOR')
+            for i in range(2): self.send_cmd(':OUTP OFF') #;turn off source. Twice, in case one is lost
+            self.send_cmd('*OPC?', TIMEOUT_CONNECT) # an answer means that the previous commands were processed
+        except (KeithleyTimeout, serial.SerialException, OSError, ValueError):
+            self.siggen_maybe_on = True
 
-        for id in self.measurement['id'].unique():
-            if id < self.plots: continue
-            cond = (self.measurement['id'] == id)
-            df = self.measurement.loc[cond]
-            ax.plot(df['vout'] ** 2 / df['impedance'], df['thd'], color=self.colors[int(id)])
-
-        # set legend color
-        ax.legend(self.measurement['id'].astype('int').unique(), fontsize=14)
-        leg = ax.get_legend()
-        #for i, j in enumerate(leg.legendHandles):
-        for i, j in enumerate(leg.legend_handles):
-            j.set_color(self.colors[i])
-
-
-        plt.gcf().canvas.draw_idle()
-        plt.gcf().canvas.start_event_loop(0.01)
-        plt.gcf().canvas.mpl_connect('motion_notify_event', self.motion_hover)
-
-    def plot(self, draw = 1):
-        self.fig, ax = plt.subplots(figsize=(14, 8.0))
-        self.fig.tight_layout()
-        #self.fig.tight_layout(rect=[0.08, 0.08, 0.95, 0.95])
-        #left bottom right top
-        self.fig.tight_layout(rect=[0, 0, 0.95, 1])
-        self.fig.set_facecolor(self.window['bg'])
-        plt.rcParams['toolbar'] = 'None'
-        ax.tick_params(labeltop=False, labelright=True,  labelsize=14)
-        ax.set(xscale="log")
-        ax.set_facecolor('xkcd:black')
-        #ax.set_facecolor('xkcd:navy blue')
-        #ax.set_facecolor('xkcd:dark blue')
-        ax.set_xlabel('Power, Wrms', fontsize=20, loc='center')
-        ax.set_ylabel('%s, %%' % self.str_measurement_type.get(), fontsize=20, loc='center')
+    def plot(self):
+        """Create the figure. It is done only once"""
+        self.fig = Figure(figsize=(6, 4), layout='constrained') # it grows with the window
+        # on Windows the color is a system name (SystemButtonFace) that matplotlib does not know
+        self.fig.set_facecolor([c / 65535 for c in self.window.winfo_rgb(self.window['bg'])])
+        self.ax = ax = self.fig.add_subplot(111)
+        ax.tick_params(labelsize=14)
+        # left axis: input signal, at the height where the curve has it. It is behind the one of THD, so the mouse works with THD
+        self.ax_vin = ax.twinx()
+        self.ax_vin.yaxis.tick_left()
+        self.ax_vin.yaxis.set_label_position('left')
+        self.ax_vin.set_ylabel('Input signal, Vrms', fontsize=20, loc='center', color='darkgreen')
+        self.ax_vin.tick_params(axis='y', labelsize=14, colors='darkgreen')
+        self.ax_vin.set_zorder(1)
+        self.ax_vin.patch.set_visible(True)
+        self.ax_vin.set_facecolor('xkcd:black')
+        ax.set_zorder(2)
+        ax.patch.set_visible(False)
+        # right axis: THD
+        ax.yaxis.tick_right()
+        ax.yaxis.set_label_position('right')
         ax.grid(which="both", axis='both', color='slategray', linestyle='--', linewidth=0.7)
-        #ax.set_xticks([20,50,100,200,500,1000,2000,5000,10000,20000], ["20", "50", "100", "200", "500", "1K", "2K", "5K", "10K", "20K"])
-        ax.set_xticks([0.01, 0.1, 1, 10, 100], ["0.01", "0.1", "1", "10", "100"])
-        ax.set_xlim([0.1, 10])
-        #ax.set_xlim([0.1, 100])
-        #ax.yaxis.set_ticks(np.arange(0, float(self.str_maxy.get()), 0.5), fontsize=20) # la escala del eje Y cada 0.5 entre 0 y 5
-        ax.yaxis.set_ticks(np.arange(0, float(self.str_maxy.get()), 0.5)) # la escala del eje Y cada 0.5 entre 0 y 5
         ax.yaxis.set_minor_locator(AutoMinorLocator())
-        #ax.xaxis.set_minor_locator(AutoMinorLocator())
-        ax.tick_params(axis='y', which='minor', length=6, width='1', left='true', right='true')
-        ax.set_ylim([0, float(self.str_maxy.get())])
-        ax.plot(self.measurement['vout'] ** 2 / self.measurement['impedance'], self.measurement['thd'], color=self.colors[0])
+        ax.tick_params(axis='y', which='minor', length=6, width=1, left=False, right=True)
+        self.set_yaxis(DEFAULT_MAXY)
 
-        # set legend color
-        ax.legend(self.measurement['id'].astype('int').unique())
-        leg = ax.get_legend()
-        #for i, j in enumerate(leg.legendHandles):
-        for i, j in enumerate(leg.legend_handles):
-            j.set_color(self.colors[i])
+        self.canvas = FigureCanvasTkAgg(self.fig, master=self.window)
+        self.canvas.mpl_connect('motion_notify_event', self.motion_hover)
+        self.draw_curves()
+        self.canvas.get_tk_widget().pack(side=TOP, fill=BOTH, expand=True)
 
-        canvas = FigureCanvasTkAgg(self.fig, master=self.window)
-        canvas.get_tk_widget().place(relx=.65, rely=.42, anchor="c")
-        if draw:
-            canvas.draw()
-            canvas.start_event_loop(0.05)
-            canvas.mpl_connect('motion_notify_event', self.motion_hover)
+    def set_log_axis(self, axis, set_lim, values):
+        """Fit a logarithmic axis to the values. It starts exactly at the lowest one, so the lines start at the
+        corner of the plot, and ends at 1, 2 or 5 (0.1, 0.2, 0.5, 1, 2, 5, 10...)"""
+        steps = [float('%de%d' % (n, e)) for e in range(-10, 11) for n in (1, 2, 5)]
+        low = min(values)
+        high = min(s for s in steps if s >= max(values) and s > low)
+        ticks = [s for s in steps if low <= s <= high]
+        if len(ticks) > 13: ticks = [s for s in ticks if ('%e' % s)[0] == '1'] # more than 4 decades: only 0.1, 1, 10...
+        if len(ticks) < 2: # number of the lowest value, without the ones that would be too close to it
+            ticks = [low] + [t for t in ticks if np.log(t / low) > 0.05 * np.log(high / low)]
+        axis.set_ticks(ticks, labels=['%.4g' % t for t in ticks])
+        axis.set_minor_locator(LogLocator(subs=range(2, 10), numticks=50))
+        axis.set_minor_formatter(NullFormatter())
+        set_lim([low, high])
+
+    def power(self, points):
+        return points['vout'] ** 2 / points['impedance']
+
+    def draw_curves(self):
+        """Draw all the curves, and fit the axes"""
+        lines = self.lines + ([self.aborted_line] if self.aborted_line else [])
+        for line in lines: line.set_data(self.power(line.points), line.points['thd'])
+        power = [w for line in lines for w in line.get_xdata() if 1e-9 < w < 1e9] # without zeros and overflows
+        self.ax.set_xscale('log')
+        self.set_log_axis(self.ax.xaxis, self.ax.set_xlim, power or [0.1, 10])
+        self.ax.set_xlabel('Power, Wrms', fontsize=20, loc='center')
+        self.set_vin_axis(lines[-1].points if lines else None)
+        # with several curves, the left axis is the one of the last curve
+        self.ax_vin.set_ylabel('Input signal, Vrms' + (' (curve %d)' % (len(lines) - 1) if len(lines) > 1 else ''),
+                               fontsize=20, loc='center', color='darkgreen')
+        self.canvas.draw_idle()
+
+    def set_vin_axis(self, points):
+        """Left axis: each input signal is at the height where the curve has it. So any place of the curve is read in
+        the three axes: power, input signal and THD"""
+        top = self.ax.get_ylim()[1]
+        ticks = [] # (input signal, height)
+        if points is not None and len(points) > 1:
+            # only where THD rises: if it falls first, as THD+N does with low signals because of the noise, two input
+            # signals would have the same height
+            rising = points.iloc[int(np.argmin(points['thd'])):]
+            low, high = rising['vin'].min(), rising['vin'].max()
+            # first the ends, then round values, and then more of them where there is room
+            values = [low, high]
+            for n in (8, 16, 32): values += list(MaxNLocator(n, steps=[1, 2, 5, 10]).tick_values(low, high))
+            for vin in values:
+                if not low <= vin <= high: continue
+                height = float(np.interp(vin, rising['vin'], rising['thd']))
+                if height > top: continue
+                # enough room for the number, and in order
+                if all((height - h) * (1 if vin > v else -1) >= 0.045 * top for v, h in ticks): ticks.append((vin, height))
+        ticks.sort()
+        self.ax_vin.set_yticks([h for v, h in ticks], labels=['%.3g' % v for v, h in ticks])
+        self.ax_vin.set_ylim([0, top])
+
+    def closest(self, points, x, y):
+        """Measured point that is closest to the mouse on the screen"""
+        with np.errstate(all='ignore'):
+            screen = self.ax.transData.transform(np.column_stack([self.power(points), points['thd']]).astype(float))
+            distance = np.hypot(*(screen - self.ax.transData.transform((x, y))).T)
+        return points.iloc[int(np.argmin(np.where(np.isfinite(distance), distance, np.inf)))]
+
+    def set_yaxis(self, maxy):
+        step = 0.5 if maxy <= 5 else 1 if maxy <= 20 else 5
+        self.ax.yaxis.set_ticks(np.arange(0, maxy + step / 100, step))
+        self.ax.set_ylim([0, maxy])
+
+    def show_legend(self):
+        if self.lines: self.ax.legend(handles=self.lines, fontsize=14, loc='upper left') # the THD usually rises to the right
+        elif self.ax.get_legend(): self.ax.get_legend().remove()
 
     def motion_hover(self, event):
         if self.measurement.empty: return
-        if self.but_start['text'] == "ABORT": return
+        if self.running: return
         if event.inaxes is not None:
             df = self.measurement
-            x = event.xdata
             y = format(event.ydata, '.2f')
-            t = df.iloc[((df['vout']**2/df['impedance'])-x).abs().argsort()[:1]]
-            vin = t['vin'].tolist()[0]
+            # closest point of the last curve and, of the others, the one with the closest input signal
+            point = self.closest(df.loc[df['id'] == df['id'].max()], event.xdata, event.ydata)
+            vin = point['vin']
+
+            rows = [d.iloc[int(np.argmin(np.abs(d['vin'] - vin)))] for _, d in df.groupby('id')]
 
             self.txt_coordinates.config(state='normal')
             self.txt_coordinates.delete('1.0', END)
 
-            for i, r in (df.loc[(df['vin'] == vin)]).iterrows():
+            for r in rows:
                 color = self.colors_det[int(r['id'])]
 
-                self.txt_coordinates.insert(END, "input:  ")
-                self.txt_coordinates.insert(END, "%s" % format(r['vin'], '.2f').rjust(6, " "), color)
-                self.txt_coordinates.insert(END, " Vrms\t\t\t")
-
-                vout = r['vout']
-                p = vout ** 2 / 8
-                self.txt_coordinates.insert(END, "power: ")
-                self.txt_coordinates.insert(END, " %s " % format(p, '.2f').rjust(6, " "), color)
-                self.txt_coordinates.insert(END, "Wrms\t\t\t")
-
-                self.txt_coordinates.insert(END, "THD: ")
+                p = r['vout'] ** 2 / r['impedance']
+                self.txt_coordinates.insert(END, "input:")
+                self.txt_coordinates.insert(END, "%s" % format(r['vin'], '.2f').rjust(6, " "), 'darkgreen')
+                self.txt_coordinates.insert(END, " Vrms   power:")
+                self.txt_coordinates.insert(END, "%s" % format(p, '.3f').rjust(7, " "), color)
+                self.txt_coordinates.insert(END, " Wrms   " + (self.types[int(r['id'])] + ":").ljust(6))
                 self.txt_coordinates.insert(END, "%s" % format(r['thd'], '.2f').rjust(6, " "), color)
                 self.txt_coordinates.insert(END, " %\n")
 
-            self.txt_coordinates.insert(END, "cursor: (%s, %s)" % (format(event.xdata, '.2f'), y))
+            self.txt_coordinates.insert(END, "cursor: (%s, %s)" % (format(event.xdata, '.3f'), y))
             self.txt_coordinates.config(state='disabled')
 
+    def display_cmd(self):
+        return 'DISP:ENAB ON' if self.chk_display_var.get() else 'DISP:ENAB OFF'
+
     def chk_display_click(self):
-        if SIM: return
-        if int(self.chk_display_var.get()):
-            self.send_cmd('DISP:ENAB ON')
-        else:
-            self.send_cmd('DISP:ENAB OFF')
+        if SIM or not self.connected: return # if not connected, it is applied when connecting
+        if self.running:
+            self.cmd_queue.put(self.display_cmd()) # only the thread uses the port while measuring
+            return
+        try:
+            self.send_cmd(self.display_cmd())
+        except (serial.SerialException, OSError) as e:
+            self.close_serial()
+            messagebox.showerror("Serial error", "Connection lost.\n\n%s" % e)
 
     def chk_debug_click(self):
         global DEBUG
         DEBUG = not DEBUG
 
 window = Tk()
+# size used when the window is restored, or if it can not be maximized
+window.geometry('%dx%d' % (min(1800, window.winfo_screenwidth()), min(1000, window.winfo_screenheight() - 80)))
+try:
+    if sys.platform.startswith('linux'): window.attributes('-zoomed', True)
+    else: window.state('zoomed')
+except TclError:
+    pass # this desktop can not maximize it
 start = mclass(window)
+window.protocol("WM_DELETE_WINDOW", start.quit) # closing with the X does the same as QUIT
 window.mainloop()
+
+
+# CHANGES - 2026-12-18 (safety of the generator, and sweeps that could not start)
+# - ABORT now turns the generator off. Before, it stayed on with the amplitude of the last point.
+# - ABORT also interrupts the reading in progress, instead of waiting for the next point. RUN is available
+#   again when the generator is already off. ABORT during the last point no longer aborts the next sweep.
+# - Closing the window with the X, or with QUIT, while measuring: stops, turns the generator off, turns the
+#   VFD display back on and exits. QUIT is now available while measuring.
+# - If the meter stops answering for 15 s (TIMEOUT) the sweep ends with a message. Before, the program waited
+#   forever. The measurements run in their own thread, so the window always responds.
+# - At the end of every sweep, for any reason: ^X, :ABOR and :OUTP OFF (twice), and *OPC? to confirm that the
+#   meter processed them. If it does not answer, a warning says that the generator may still be on.
+# - The settings of the generator, with the amplitude of the first point, are sent twice before turning it on.
+#   The default amplitude of the meter is 0.5 Vrms, more than the usual first point.
+# - Max input signal limited to 2 Vrms (MAX_VIN), 5.657 Vpp. Comma and point are both valid as decimal separator.
+# - Min and max input signal can be entered in Vrms or Vpp. The unit is the same for both, and changing it
+#   converts the values. The meter, the plot and the exported file always use Vrms: Vrms = Vpp / 2.828.
+# - The sweep always has the requested quantity of points and ends exactly at the max input signal. Before, the
+#   rounding of the step could add a point above it (0.1 to 1.5 V with 25 points reached 1.5575 V).
+# - It works with pandas 3, where DataFrame._append no longer exists. It also works with pandas 2.
+# - All the fields are checked when clicking RUN, before sending anything. Before, an invalid value left the
+#   window locked. Impedances with decimals are accepted.
+# - The port is opened when clicking RUN, not when the program starts. If it fails, a message shows the cause.
+# - The points of an aborted sweep are removed from the table, instead of being left as zeros. Its drawing
+#   stays until the next RUN.
+#
+# CHANGES - 2026-12-18 (limit of THD)
+# - New field "stop if THD exceeds", in %, 10 by default (DEFAULT_MAX_THD). Each point is compared as soon as it
+#   is measured. If it is higher, or the meter sends an overflow, the sweep ends and the generator is turned off.
+#   The limit applies to what is being measured: THD or THD+N.
+# - The measured points are kept as a normal curve, including the one above the limit. The status line shows its
+#   THD and its input signal.
+# - The meter needs a complete reading to know the THD, so the limit acts after the reading, not instantly.
+#
+# CHANGES - 2026-12-18 (window, plot, export and help)
+# - The power next to the mouse uses the impedance of each curve. Before, it was always calculated with 8 ohms.
+# - Each curve keeps the impedance it was measured with. Before, a new sweep with another impedance also changed
+#   the power of the previous curves.
+# - The title, the Y axis and the text of the mouse say what was measured: THD or THD+N. With curves of both
+#   types the Y axis says THD / THD+N.
+# - The window opens maximized, the buttons are in a row at the bottom, and the plot uses the remaining space.
+#   It no longer covers the title, the fields or EXPORT.
+# - EXPORT asks for the name of the file, and before overwriting it. If it can not be written, a message says why.
+# - There is only one figure, and one line for each curve. Before, every point drew the complete curve again over
+#   the previous ones, and every CLEAR left a figure in memory.
+# - New help icon, next to EXPORT.
+# - Adapted to run on Windows: color of the plot, and serial port set in PORT_WINDOWS.
+#
+# CHANGES - 2026-12-18 (axes, settling time and legend)
+# - Wait of 0.3 s (SETTLE_TIME) between changing the amplitude and measuring. ABORT also interrupts it.
+# - The legend shows the number of the curve, THD or THD+N, the impedance and the frequency. It is now on the
+#   left, because on the right it covered the highest powers.
+# - The power next to the mouse has 3 decimals. Before, less than 0.005 W was shown as 0.00.
+# - The power axis adjusts itself to all the curves, after each point. Before, it was fixed from 0.1 to 10 W and
+#   the points outside were not seen.
+# - The left axis is now the input signal. Each value is at the height where the curve has it, so the curve is
+#   read in the three axes: power, input signal and distortion. The scale of THD is now only on the right.
+# - Text of the mouse: the input signal is always green, as its axis, and the values of the first curve are gray
+#   instead of almost white. The curve is still white.
+# - SIM: simulated amplifier that clips at around 10 W with 8 ohms, instead of random values. Its gain, its clipping
+#   level and its distortion change a little in each sweep.
+# - Min and max input signal, and their unit, are disabled after the first curve, until CLEAR.
+#
+# PENDING
+# - If the meter loses a command of amplitude, that point is saved with the wrong input signal.
