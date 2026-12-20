@@ -1519,7 +1519,6 @@ window.mainloop()
 #    20000 Hz     732, 14640 Hz      52, 20000 Hz    1022, 20440 Hz    1022, 20440 Hz
 #
 # PENDING
-# - Compare Audio with Complete on the real meter: the levels have to be the same.
 # - Check 50 Hz on the real meter: the highest peak has to be at 50 Hz, without the warning.
 # - Confirm with the real meter that STOP and QUIT turn the generator off during a measurement.
 # - Find out why the meter stops answering after asking for the settings of the generator.

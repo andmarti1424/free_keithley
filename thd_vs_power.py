@@ -4,7 +4,8 @@ PORT_WINDOWS = 'COM3' # see the number in the Device Manager, Ports (COM & LPT)
 SIM = 1
 DEBUG = 1
 DISPLAY = 0 # display on or off
-DEFAULT_QTY_HARM = 4 # default number of harmonics to use for THD measurement of each freq.
+DEFAULT_HARMONIC = 2 # default harmonic to measure with 'Single harmonic'
+DEFAULT_QTY_HARM = 8 # default number of harmonics to use for THD measurement of each freq.
 DEFAULT_VIN_MIN = 0.1
 DEFAULT_VIN_MAX = 1.5
 DEFAULT_POINTS = 40
@@ -16,6 +17,10 @@ SETTLE_TIME = 0.3 # in seconds, between changing the amplitude and measuring, so
 MAX_VIN = 2 # in Vrms. Safety limit for the output of the generator
 VPP_PER_VRMS = 2 * 2 ** 0.5 # only for a sine wave
 MAX_POINTS = 500
+MAX_LABEL = 30 # characters of the label of a curve
+MAX_HARM = 64 # highest harmonic that the meter can measure...
+MAX_HARM_FREQ = 50000 # ...and its highest frequency, in Hz
+MODE_THD, MODE_THDN, MODE_SINGLE = 0, 1, 2 # values of the radio buttons
 OVERFLOW = 9e37 # the meter sends 9.9e37 when it has no valid value
 SIM_INTERVAL = 0.1 # in seconds, time between simulated measurements. Only used on sim.
 POLL_TIME = 50 # in ms. How often the window looks for new results
@@ -72,7 +77,8 @@ FIELDS
 ------
 - Measure: THD only adds the harmonics. THD+N adds everything that is not
   the fundamental: harmonics, hum and noise. At low power the noise is
-  larger compared with the signal, so THD+N rises there.
+  larger compared with the signal, so THD+N rises there. Single harmonic
+  is the level of only one harmonic, without noise.
 - load impedance: value of the load resistor. Each curve keeps the
   impedance it was measured with.
 - min / max input signal: range of the generator, in Vrms or Vpp. The
@@ -80,16 +86,25 @@ FIELDS
   (5.657 Vpp). Start low with an amplifier that you do not know.
 - points in input range: quantity of steps, equally spaced in voltage.
 - input signal freq.: from 10 to 20000 Hz.
-- number of harmonics: highest harmonic included in THD, from 2 to 64.
-  It has no effect in THD+N.
-- max value in Y axis: only changes the plot, not the measurement.
+- number of harmonics: highest harmonic included in THD, from 2 to 64. With
+  3, the harmonics 2 and 3 are added. It is disabled in THD+N, where it has
+  no effect.
+- harmonic: with Single harmonic, the same field is the harmonic to measure.
+  With 3, only the 3rd one. The meter measures up to 50 kHz. To compare the
+  2nd with the 3rd, make one curve of each. They are called H2 and H3.
+  THD and Single harmonic keep their own value of this field.
+- max value in Y axis: only changes the plot, not the measurement. It is
+  applied in the next RUN. Use a low one, as 0.5, to see a small harmonic.
 - stop if THD exceeds: safety limit. If a point is above it, the sweep
   ends and the generator is turned off. The points already measured are
-  kept, including that one. It applies to the type selected: THD or
-  THD+N.
+  kept, including that one. It applies to the type selected, THD or THD+N.
+  With Single harmonic it applies to the total THD, not to that harmonic.
 
   The limit acts after each reading is complete, not instantly. Use many
   points, so each step is small.
+- label: optional text to identify the curve, for example left channel. It
+  is shown in the legend, in the text of the mouse and in the exported file.
+  Write it before RUN. Up to 30 characters.
 
 BUTTONS
 -------
@@ -99,8 +114,12 @@ BUTTONS
   discarded. The drawing stays until the next RUN.
 - CLEAR: deletes all the curves.
 - EXPORT: saves all the curves in a CSV file. Columns: id (number of the
-  curve, as in the legend), vin and vout in Vrms, thd in % and impedance
-  in ohms.
+  curve, as in the legend), vin and vout in Vrms, thd in %, impedance in
+  ohms, type (THD, THD+N, or H2, H3... for a single harmonic), freq in Hz
+  and harmonics (the highest one included in THD, or the one measured with
+  Single harmonic. Empty for THD+N). In a single harmonic, thd is the level
+  of that harmonic. label is the text entered for the curve. If the meter
+  could not measure a value because it was out of range, it says "overflow".
 
 PLOT
 ----
@@ -120,9 +139,12 @@ PLOT
   with: THD or THD+N, load impedance and frequency.
 - The power axis adjusts itself to all the curves while measuring.
 - Move the mouse over the plot, when it is not measuring, to see the input
-  signal, the power and the distortion of the closest measured point of the
-  last curve. Of the other curves, it shows the point with the closest input
-  signal.
+  signal, the power and the distortion of each curve at that power. They
+  are the ones of the closest measured point, so the power is not exactly
+  the one of the mouse. With more points it is closer.
+- cursor: position of the mouse in the three axes: input signal, power and
+  distortion. The input signal is the one of the left axis, so it is the
+  one of the last curve. It is -- where the left axis has no values.
 
 MESSAGES
 --------
@@ -155,7 +177,8 @@ class mclass:
         self.ser = serial.Serial()
         self.window = window
         self.plots = 0 # number of plots done. can be up to 4
-        self.types = [] # type of each curve: THD or THD+N
+        self.labels = [] # text entered by the user for each curve
+        self.types = [] # type of each curve: THD, THD+N, or H2, H3... for a single harmonic
         self.lines = [] # one line for each curve
         self.aborted_line = None # drawing of an aborted sweep. It stays until the next RUN
         self.help_window = None
@@ -191,17 +214,23 @@ class mclass:
         self.panel.pack(side=LEFT, fill=Y, padx=(30, 0))
 
         # TYPE OF MEASUREMENT radio button
-        self.lbl_measure = Label(self.panel, text = "Measure:", font=('Courier New', 18), background=self.window['bg'])
-        self.lbl_measure.grid(row=0, column=0, sticky='w')
+        top = Frame(self.panel, background=self.window['bg']) # on its own, so its texts do not widen the fields below
+        top.grid(row=0, column=0, columnspan=3, sticky='w')
+        self.lbl_measure = Label(top, text = "Measure:", width=17, anchor='w', font=('Courier New', 18), background=self.window['bg'])
+        self.lbl_measure.pack(side=LEFT)
         self.rad_var = IntVar()
-        self.rad_var.set(1)
-        self.rad_values = ["THD", "THD+N"]
-        fr = Frame(self.panel, background=self.window['bg'])
-        fr.grid(row=0, column=1, columnspan=2, sticky='w')
+        self.rad_var.set(0) # THD
+        self.rad_values = ["THD", "THD+N", "Single harmonic"]
+        fr = Frame(top, background=self.window['bg'])
+        fr.pack(side=LEFT)
         self.rad_thd = Radiobutton(fr, variable=self.rad_var, text=self.rad_values[0], value=0, font=('Courier New', 18), command=self.change_measurement_type, background=self.window['bg'], highlightthickness=0)
         self.rad_thd.pack(anchor='w')
         self.rad_thdn = Radiobutton(fr, variable=self.rad_var, text=self.rad_values[1], value=1, font=('Courier New', 18), command=self.change_measurement_type, background=self.window['bg'], highlightthickness=0)
         self.rad_thdn.pack(anchor='w')
+        self.rad_single = Radiobutton(fr, variable=self.rad_var, text=self.rad_values[2], value=2, font=('Courier New', 18), command=self.change_measurement_type, background=self.window['bg'], highlightthickness=0)
+        self.rad_single.pack(anchor='w')
+        self.mode = MODE_THD # the one of the value now in the field of harmonics
+        self.harm_values = {MODE_THD: str(DEFAULT_QTY_HARM), MODE_SINGLE: str(DEFAULT_HARMONIC)} # each one keeps its own
 
         # unit of min and max input signal. It is the same for both, so changing one combo changes the other
         self.vin_unit = 'Vrms' # unit of the values now in the entries
@@ -219,12 +248,19 @@ class mclass:
         self.add_field(6, 'harm_qty', "number of harmonics", DEFAULT_QTY_HARM)
         self.add_field(7, 'maxy', "max value in Y axis", DEFAULT_MAXY, "%")
         self.add_field(8, 'max_thd', "stop if THD exceeds", DEFAULT_MAX_THD, "%")
+        # label to identify the curve. It can be empty. It uses the whole row, because it is longer than the others
+        row = Frame(self.panel, background=self.window['bg'])
+        row.grid(row=9, column=0, columnspan=3, sticky='w', pady=6)
+        Label(row, text="label", font=('Courier New', 18), width=8, anchor='w', background=self.window['bg']).pack(side=LEFT)
+        self.etr_label = Entry(row, font=('Courier New', 18), width=25, validate='key',
+                               validatecommand=(window.register(lambda text: len(text) <= MAX_LABEL), '%P'))
+        self.etr_label.pack(side=LEFT)
         self.etr_load_impedance.focus_set()
 
         # details - input sweep
         self.str_details = StringVar()
         self.lbl_details = Label(self.panel, textvariable=self.str_details, font=('Courier New', 18), wraplength=460, justify='left', background=self.window['bg'])
-        self.lbl_details.grid(row=9, column=0, columnspan=3, sticky='w', pady=(15, 0))
+        self.lbl_details.grid(row=10, column=0, columnspan=3, sticky='w', pady=(15, 0))
 
         # coordinates
         self.txt_coordinates = Text(window, bd=0, height=5, width=20, wrap="none", state="disabled", font=('Courier New', 18 if window.winfo_screenwidth() >= 1600 else 14), background=self.window['bg'])
@@ -270,16 +306,18 @@ class mclass:
         #end of ui
 
 
-        self.measurement = pd.DataFrame(columns = ['id', 'vin', 'vout', 'thd', 'impedance'])
+        self.measurement = pd.DataFrame(columns = ['id', 'vin', 'vout', 'thd', 'impedance', 'type', 'freq', 'harmonics', 'label'])
 
     def add_field(self, row, name, text, default, unit=''):
         """One row of the panel: name, entry and unit"""
-        Label(self.panel, text=text, font=('Courier New', 18), background=self.window['bg']).grid(row=row, column=0, sticky='w', pady=6)
+        label = Label(self.panel, text=text, font=('Courier New', 18), background=self.window['bg'])
+        label.grid(row=row, column=0, sticky='w', pady=6)
         var = StringVar()
         var.set(default)
         entry = Entry(self.panel, textvariable=var, font=('Courier New', 18), width=6)
         entry.grid(row=row, column=1, padx=8)
         if unit: Label(self.panel, text=unit, font=('Courier New', 18), background=self.window['bg']).grid(row=row, column=2, sticky='w')
+        setattr(self, 'lbl_' + name, label)
         setattr(self, 'str_' + name, var)
         setattr(self, 'etr_' + name, entry)
 
@@ -434,6 +472,7 @@ class mclass:
         """Check and collect what the sweep needs, because the thread must not touch the window.
         Returns None if something is not valid, before sending anything to the meter"""
         limit = "%g Vrms (%.3f Vpp)" % (MAX_VIN, MAX_VIN * VPP_PER_VRMS)
+        mode = int(self.rad_var.get())
         fields = [ # name, title, entry, conversion, condition, what is valid
             ('impedance', "Load impedance", self.etr_load_impedance, self.number, lambda v: 0 < v <= 10000,
              "a number greater than 0, up to 10000 ohms"),
@@ -445,15 +484,16 @@ class mclass:
              "a whole number between 2 and %d" % MAX_POINTS),
             ('freq', "Input signal frequency", self.etr_freq, self.number, lambda v: 10 <= v <= 20000,
              "a number between 10 and 20000 Hz"),
-            ('harm', "Number of harmonics", self.etr_harm_qty, int, lambda v: 2 <= v <= 64,
-             "a whole number between 2 and 64"),
+            ('harm', "Harmonic" if mode == MODE_SINGLE else "Number of harmonics", self.etr_harm_qty, int,
+             lambda v: 2 <= v <= MAX_HARM, "a whole number between 2 and %d" % MAX_HARM),
             ('maxy', "Max value in Y axis", self.etr_maxy, self.number, lambda v: 0 < v <= 100,
              "a number greater than 0, up to 100 %"),
             ('max_thd', "THD limit", self.etr_max_thd, self.number, lambda v: 0 < v <= 100,
              "a number greater than 0, up to 100 %"),
         ]
-        p = {'type': self.rad_values[int(self.rad_var.get())].replace("+", "")}
+        p = {'mode': mode}
         for name, title, entry, convert, valid, text in fields:
+            if name == 'harm' and mode == MODE_THDN: continue # the field is disabled, because it has no effect
             try:
                 p[name] = convert(entry.get())
                 if not valid(p[name]): raise ValueError("out of limits")
@@ -465,9 +505,26 @@ class mclass:
             messagebox.showerror("Input signal", "The max input signal must be greater than the min input signal.")
             self.etr_vin_max.focus_set()
             return None
+        if mode == MODE_SINGLE and p['harm'] * p['freq'] > MAX_HARM_FREQ:
+            messagebox.showerror("Harmonic", "The harmonic %d of %g Hz is at %g Hz, and the meter only measures up to %d Hz."
+                                 % (p['harm'], p['freq'], p['harm'] * p['freq'], MAX_HARM_FREQ))
+            self.etr_harm_qty.focus_set()
+            return None
+        # highest harmonic for the THD of the meter. With a single harmonic, that THD is only for the safety limit
+        p['top_harm'] = p['harm'] if mode == MODE_THD else max(self.thd_harmonics(), p.get('harm', 2))
+        p['name'] = 'H%d' % p['harm'] if mode == MODE_SINGLE else self.rad_values[mode] # in the legend, the mouse...
+        p['label'] = ' '.join(self.etr_label.get().split())
         # always the requested quantity of points, and the last one is exactly the max input signal
         p['vin'] = [round(float(v), 4) for v in np.linspace(p['vin_min'], p['vin_max'], p['points'])]
         return p
+
+    def thd_harmonics(self):
+        """Number of harmonics of THD when another type is selected. It may have been left with an invalid value"""
+        try:
+            value = int(self.harm_values[MODE_THD])
+        except ValueError:
+            return DEFAULT_QTY_HARM
+        return value if 2 <= value <= MAX_HARM else DEFAULT_QTY_HARM
 
     #enable en setup internal SIG GEN
     def enable_siggen(self, p):
@@ -488,20 +545,32 @@ class mclass:
     def setup_thd_measurement(self, p):
         if DEBUG: print("setup THD measurement")
         self.send_cmd(':SENS:FUNC \'DIST\'')
-        self.send_cmd(':SENS:DIST:TYPE ' + p['type'])
-        self.send_cmd(':SENS:DIST:HARM ' + "{0:02d}".format(p['harm']))
-        self.send_cmd(':UNIT:DIST PERC')
+        self.send_cmd(':SENS:DIST:TYPE ' + ('THDN' if p['mode'] == MODE_THDN else 'THD'))
+        self.send_cmd(':SENS:DIST:HARM ' + "{0:02d}".format(p['top_harm']))
+        # the meter gives the single harmonics in dB
+        self.send_cmd(':UNIT:DIST ' + ('DB' if p['mode'] == MODE_SINGLE else 'PERC'))
         self.send_cmd(':SENS:DIST:SFIL NONE')
         self.send_cmd(':SENS:DIST:RANG:AUTO ON')
         self.send_cmd(':SENS:DIST:FREQ:AUTO ON')
 
-    def measure_thd(self):
+    def measure_thd(self, p):
         if DEBUG: print("measure THD")
         # return dist in percent
-        res = self.send_cmd(':READ?')
-        res = float(format(float(res), '.3f'))
+        res = float(self.send_cmd(':READ?'))
+        if p['mode'] == MODE_SINGLE: res = self.db_to_percent(res)
+        res = float(format(res, '.3f'))
         if DEBUG: print("% dist: " + str(res))
         return res
+
+    def measure_harmonic(self, harm):
+        """Level of one harmonic of the last reading, in % of the fundamental. It does not measure again"""
+        res = self.db_to_percent(float(self.send_cmd(':SENS:DIST:HARM:MAGN? {h:02d},{h:02d}'.format(h=harm))))
+        res = float(format(res, '.4f'))
+        if DEBUG: print("%% harmonic %d: %s" % (harm, res))
+        return res
+
+    def db_to_percent(self, db):
+        return db if db >= OVERFLOW else 100 * 10 ** (db / 20)
 
     def quit(self):
         """QUIT button and window X"""
@@ -516,6 +585,14 @@ class mclass:
         self.window.destroy()
 
     def change_measurement_type(self):
+        mode = int(self.rad_var.get())
+        # the same field is the number of harmonics of THD, or which one is measured with Single harmonic
+        if mode != self.mode:
+            if self.mode in self.harm_values: self.harm_values[self.mode] = self.str_harm_qty.get()
+            self.mode = mode
+            self.str_harm_qty.set(self.harm_values.get(mode, self.harm_values[MODE_THD]))
+        self.lbl_harm_qty.config(text = "harmonic" if mode == MODE_SINGLE else "number of harmonics")
+        self.etr_harm_qty.config(state = 'disabled' if mode == MODE_THDN else 'normal')
         self.str_title.set("Keithley 2015 - %s vs Power" % self.rad_values[int(self.rad_var.get())])
         if not self.types: self.set_ylabel()
 
@@ -524,6 +601,11 @@ class mclass:
         types = sorted(set(self.types)) or [self.rad_values[int(self.rad_var.get())]]
         self.ax.set_ylabel('%s, %%' % ' / '.join(types), fontsize=20, loc='center')
         self.canvas.draw_idle()
+
+    def text(self, value, decimals):
+        """Number as text. The meter sends 9.9e37 when the value is out of range"""
+        if value >= OVERFLOW: return 'overflow'
+        return format(value, decimals) if decimals else str(float(value))
 
     def export(self):
         if not len(self.measurement):
@@ -534,7 +616,9 @@ class mclass:
                                             defaultextension='.csv', filetypes=[("CSV file", "*.csv")])
         if not name: return # cancelled
         try:
-            self.measurement.to_csv(name, index=False)
+            table = self.measurement.copy()
+            for column in ('vout', 'thd'): table[column] = [self.text(v, '') for v in table[column]]
+            table.to_csv(name, index=False)
         except OSError as e:
             messagebox.showerror("Export error", "Could not write the file. Is it open in another program?\n\n%s" % e)
         else:
@@ -544,13 +628,14 @@ class mclass:
         self.txt_coordinates.config(state='normal')
         self.txt_coordinates.delete('1.0', END)
         self.txt_coordinates.config(state='disabled')
-        self.measurement = pd.DataFrame(columns = ['id', 'vin', 'vout', 'thd', 'impedance'])
+        self.measurement = pd.DataFrame(columns = ['id', 'vin', 'vout', 'thd', 'impedance', 'type', 'freq', 'harmonics', 'label'])
         self.plots = 0 # number of plots done. can be up to 4
         self.set_controls(True) # the input signal can be changed again
         self.remove_aborted()
         for line in self.lines: line.remove()
         self.lines = []
         self.types = []
+        self.labels = []
         self.str_details.set("")
         self.draw_curves()
         self.show_legend()
@@ -573,9 +658,10 @@ class mclass:
 
     def set_controls(self, enabled):
         state = 'normal' if enabled else 'disabled'
-        for c in (self.etr_load_impedance, self.etr_points, self.etr_harm_qty,
-                  self.etr_maxy, self.etr_max_thd, self.etr_freq, self.rad_thd, self.rad_thdn, self.but_clear, self.but_export):
+        for c in (self.etr_load_impedance, self.etr_points, self.etr_maxy, self.etr_max_thd, self.etr_freq, self.etr_label,
+                  self.rad_thd, self.rad_thdn, self.rad_single, self.but_clear, self.but_export):
             c.config(state = state)
+        self.etr_harm_qty.config(state = 'disabled' if self.mode == MODE_THDN else state) # no effect in THD+N
         # all the curves must have the same input signal: once there is one, it can not be changed until CLEAR
         vin = enabled and not self.plots
         for c in (self.etr_vin_min, self.etr_vin_max):
@@ -593,18 +679,22 @@ class mclass:
 
         # add the points of this sweep to the data structure
         new = pd.DataFrame({'id': float(self.plots), 'vin': params['vin'], 'vout': np.nan, 'thd': np.nan,
-                            'impedance': params['impedance']})
+                            'impedance': params['impedance'], 'type': params['name'],
+                            'freq': params['freq'],
+                            # the number of harmonics has no effect in THD+N, so it is empty there
+                            'harmonics': str(params.get('harm', '')), 'label': params['label']})
         self.measurement = pd.concat([self.measurement, new], ignore_index=True) if self.plots else new
 
         # one line for this curve. Each new point is added to it
         self.remove_aborted()
-        self.types.append(self.rad_values[int(self.rad_var.get())])
+        self.types.append(params['name'])
+        self.labels.append(params['label'])
         label = "%d: %s, %g ohms, %g Hz" % (self.plots, self.types[-1], params['impedance'], params['freq'])
+        if params['label']: label += ", " + params['label'].replace('$', r'\$') # matplotlib takes $ as a formula
         self.lines += self.ax.plot([], [], color=self.colors[self.plots], label=label)
         self.lines[-1].points = new.iloc[:0] # nothing measured yet
         self.draw_curves()
         self.set_yaxis(params['maxy'])
-        # the input signal is drawn only for the last curve
         self.set_ylabel()
         self.show_legend()
 
@@ -634,7 +724,7 @@ class mclass:
 
     def show_result(self, vin, vout=None, thd=None):
         if vout is None: # the point is going to be measured
-            if not self.stop_event.is_set(): self.str_details.set("Measuring THD at " + format(vin, ".4f") + " Vrms input")
+            if not self.stop_event.is_set(): self.str_details.set("Measuring %s at " % self.types[-1] + format(vin, ".4f") + " Vrms input")
             return
         # save measured data
         cond = (self.measurement['id'] == self.plots) & (self.measurement['vin'] == vin)
@@ -659,6 +749,7 @@ class mclass:
             self.measurement = self.measurement.loc[self.measurement['id'] != self.plots].reset_index(drop=True)
             self.aborted_line = self.lines.pop()
             self.types.pop()
+            self.labels.pop()
             self.str_details.set("ABORTED")
         if DEBUG: print(self.measurement)
 
@@ -689,21 +780,29 @@ class mclass:
             for vin in p['vin']:
                 while not self.cmd_queue.empty(): self.send_cmd(self.cmd_queue.get())
                 self.results.put((vin,))
-                if DEBUG: print("Measuring THD at " , format(vin, ".4f") , " Vrms input")
+                if DEBUG: print("Measuring %s at " % p['name'], format(vin, ".4f") , " Vrms input")
                 if SIM:
                     if self.stop_event.wait(SIM_INTERVAL): raise Stopped()
                     ideal = vin * gain
                     vout = ideal / (1 + (ideal / clip) ** 8) ** (1 / 8)
                     # THD rises slowly with the level, and fast when it clips. Plus a small random variation
-                    thd = (0.2 + slope * vout + 8 * (ideal / vout - 1)) * np.random.uniform(0.98, 1.02)
+                    clipping = 8 * (ideal / vout - 1)
+                    thd = (0.2 + slope * vout + clipping) * np.random.uniform(0.98, 1.02)
+                    value = thd
+                    if p['mode'] == MODE_SINGLE:
+                        # nearly all 2nd harmonic, and the 3rd one grows when it clips
+                        h3 = min(0.1 * thd + 0.7 * clipping, 0.9 * thd)
+                        value = {2: (thd ** 2 - h3 ** 2) ** 0.5, 3: h3}.get(p['harm'], 0.1 * thd / p['harm'])
                 else:
                     self.set_siggen_amp(vin)
                     if self.stop_event.wait(SETTLE_TIME): raise Stopped()
                     #get thd in %
-                    thd = self.measure_thd()
+                    thd = self.measure_thd(p)
                     #get vout in Vrms
                     vout = float(format(float(self.send_cmd(':SENS:DIST:RMS?')), '.6f'))
-                self.results.put((vin, vout, thd))
+                    # what is drawn: THD, THD+N or a single harmonic
+                    value = self.measure_harmonic(p['harm']) if p['mode'] == MODE_SINGLE else thd
+                self.results.put((vin, vout, value))
                 if not thd <= p['max_thd']: # safety limit. The generator is turned off below, in release_meter()
                     value = "overflow" if thd >= OVERFLOW else "%.2f %%" % thd
                     self.limit_text = "STOPPED: THD %s at %.3f Vrms" % (value, vin)
@@ -825,19 +924,37 @@ class mclass:
         self.ax_vin.set_ylim([0, top])
 
     def closest(self, points, x, y):
-        """Measured point that is closest to the mouse on the screen"""
+        """Measured point of a curve at the power where the mouse is. None if the curve has no points there"""
         with np.errstate(all='ignore'):
             screen = self.ax.transData.transform(np.column_stack([self.power(points), points['thd']]).astype(float))
-            distance = np.hypot(*(screen - self.ax.transData.transform((x, y))).T)
-        return points.iloc[int(np.argmin(np.where(np.isfinite(distance), distance, np.inf)))]
+        mouse = self.ax.transData.transform((x, y))
+        dx = np.nan_to_num(np.abs(screen[:, 0] - mouse[0]), nan=np.inf)
+        dy = np.nan_to_num(np.abs(screen[:, 1] - mouse[1]), nan=np.inf)
+        power = self.power(points)
+        if not power.min() <= x <= power.max() and dx.min() > 10: return None # in pixels
+        # when the output clips, many points have almost the same power: of those, the closest in height
+        return points.iloc[int(np.argmin(np.where(dx <= dx.min() + 3, dy, np.inf)))]
+
+    def vin_at(self, thd):
+        """Input signal that the left axis has at a height, as text"""
+        points = self.lines[-1].points
+        rising = points.iloc[int(np.argmin(points['thd'])):]
+        rising = rising[rising['thd'] > rising['thd'].cummax().shift(fill_value=-1)] # always higher than the previous ones
+        if not rising['thd'].iloc[0] <= thd <= rising['thd'].iloc[-1]: return '--'
+        return format(float(np.interp(thd, rising['thd'], rising['vin'])), '.2f')
 
     def set_yaxis(self, maxy):
-        step = 0.5 if maxy <= 5 else 1 if maxy <= 20 else 5
+        # about 10 numbers. A single harmonic can need a much smaller scale than THD
+        step = next((s for s in (0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5) if maxy <= 10 * s), 10)
         self.ax.yaxis.set_ticks(np.arange(0, maxy + step / 100, step))
         self.ax.set_ylim([0, maxy])
 
     def show_legend(self):
-        if self.lines: self.ax.legend(handles=self.lines, fontsize=14, loc='upper left') # the THD usually rises to the right
+        if self.lines:
+            for size in (14, 12, 10, 8): # the largest one that fits in the plot
+                legend = self.ax.legend(handles=self.lines, fontsize=size, loc='upper left') # the THD usually rises to the right
+                legend.set_in_layout(False) # a long label must not make the plot smaller
+                if legend.get_window_extent(self.canvas.get_renderer()).width < 0.95 * self.ax.get_window_extent().width: break
         elif self.ax.get_legend(): self.ax.get_legend().remove()
 
     def motion_hover(self, event):
@@ -845,29 +962,34 @@ class mclass:
         if self.running: return
         if event.inaxes is not None:
             df = self.measurement
-            y = format(event.ydata, '.2f')
-            # closest point of the last curve and, of the others, the one with the closest input signal
-            point = self.closest(df.loc[df['id'] == df['id'].max()], event.xdata, event.ydata)
-            vin = point['vin']
-
-            rows = [d.iloc[int(np.argmin(np.abs(d['vin'] - vin)))] for _, d in df.groupby('id')]
+            y = format(event.ydata, '.2f' if self.ax.get_ylim()[1] > 1 else '.4f')
+            # of each curve, the point at the power where the mouse is
+            rows = [(int(i), self.closest(d, event.xdata, event.ydata)) for i, d in df.groupby('id')]
 
             self.txt_coordinates.config(state='normal')
             self.txt_coordinates.delete('1.0', END)
 
-            for r in rows:
-                color = self.colors_det[int(r['id'])]
-
+            # on a small screen, with labels the lines only fit with a smaller font
+            if self.window.winfo_screenwidth() < 1600: self.txt_coordinates.config(font=('Courier New', 11 if any(self.labels) else 14))
+            for i, r in rows:
+                color = self.colors_det[i]
+                if r is None:
+                    self.txt_coordinates.insert(END, "curve %d: no points at this power\n" % i, color)
+                    continue
                 p = r['vout'] ** 2 / r['impedance']
                 self.txt_coordinates.insert(END, "input:")
                 self.txt_coordinates.insert(END, "%s" % format(r['vin'], '.2f').rjust(6, " "), 'darkgreen')
                 self.txt_coordinates.insert(END, " Vrms   power:")
-                self.txt_coordinates.insert(END, "%s" % format(p, '.3f').rjust(7, " "), color)
-                self.txt_coordinates.insert(END, " Wrms   " + (self.types[int(r['id'])] + ":").ljust(6))
-                self.txt_coordinates.insert(END, "%s" % format(r['thd'], '.2f').rjust(6, " "), color)
-                self.txt_coordinates.insert(END, " %\n")
+                self.txt_coordinates.insert(END, "%s" % ('overflow' if r['vout'] >= OVERFLOW else format(p, '.3f')).rjust(7, " "), color)
+                self.txt_coordinates.insert(END, " Wrms   " + (self.types[i] + ":").ljust(6))
+                # a single harmonic can be much lower than THD
+                self.txt_coordinates.insert(END, "%s" % self.text(r['thd'], '.3f' if self.types[i][0] == 'H' else '.2f').rjust(6, " "), color)
+                self.txt_coordinates.insert(END, " %")
+                if self.labels[i]: self.txt_coordinates.insert(END, "   " + self.labels[i], color)
+                self.txt_coordinates.insert(END, "\n")
 
-            self.txt_coordinates.insert(END, "cursor: (%s, %s)" % (format(event.xdata, '.3f'), y))
+            # input signal (left axis), power and THD where the mouse is
+            self.txt_coordinates.insert(END, "cursor: (%s, %s, %s)" % (self.vin_at(event.ydata), format(event.xdata, '.3f'), y))
             self.txt_coordinates.config(state='disabled')
 
     def display_cmd(self):
@@ -962,5 +1084,23 @@ window.mainloop()
 #   level and its distortion change a little in each sweep.
 # - Min and max input signal, and their unit, are disabled after the first curve, until CLEAR.
 #
+# CHANGES - 2026-12-19
+# - If the meter sends an overflow, the text of the mouse and the exported file say "overflow", not 9.9e37.
+# - The exported file has three new columns: type (THD or THD+N), freq and harmonics.
+# - 8 harmonics by default, as in fft.py, so the THD of both programs can be compared. It was 4.
+# - The program starts with THD selected. It was THD+N.
+# - Text of the mouse: each curve shows its point at the power where the mouse is. Before, with several curves, they
+#   showed the one with the same input signal as the last curve, at another power.
+# - The position of the cursor also has the input signal: (input signal, power, distortion).
+# - New type of measurement: Single harmonic. It draws the level of only one harmonic, in % of the fundamental. The
+#   field "number of harmonics" is then "harmonic". Each type keeps its own value of that field.
+# - The limit of THD uses the total THD, also when measuring a single harmonic.
+# - The number of harmonics is disabled in THD+N, where it has no effect.
+# - The numbers of the right axis adjust to its max value. Before, below 1 % there were only one or two.
+#
+# CHANGES - 2026-12-20
+# - New field "label": optional text to identify the curve. It is shown in the legend and in the text of the mouse, and
+#   it is a new column of the exported file.
+#
 # PENDING
-# - If the meter loses a command of amplitude, that point is saved with the wrong input signal.
+# - Check Single harmonic with the real meter: with the same signal, it has to be equal to the one of thd.py.
