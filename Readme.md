@@ -9,6 +9,7 @@ Free measurement / plotting software for Keithley 2015 THD multimeter
  - Vdc logger
  - THD vs Freq.
  - Freq. response plot
+ - Valve (tube) plate curve tracer, with a valve tester bench
 
 ## Requirements
  - `python 3.10+`
@@ -16,6 +17,7 @@ Free measurement / plotting software for Keithley 2015 THD multimeter
  - `python-pyserial`
  - `tkinter (tk)`
  - `python-heapdict`
+ - `numpy` and `scipy`: only for the extrapolation in curve_tracer.py
 
 ## Usage
 ```python thd_vs_power.py```
@@ -33,6 +35,55 @@ or..
 ```python thd.py```
 
 ```python fft.py```
+
+```python curve_tracer.py```
+
+## curve_tracer.py: extra program for tracing curves of a valve using Akikaze tube tester
+### Purpose
+Measure the plate (anode) curves of a real triode, Ia as a function of Va for several grid
+voltages, to use them in [loadline_plotter](https://github.com/andmarti1424/loadline_plotter)
+instead of the typical datasheet curves. Each valve is different: with its own curves, the load
+line, gain and distortion that loadline_plotter calculates are those of the valve you have.
+
+### What it does
+ - Guides the measurement point by point: for each plate voltage it asks you to set Va and Vg on
+   the bench, and the Keithley measures Ia.
+ - Protects the valve: before each point it estimates the next current (3/2 power law) and does
+   not ask for points that would go over the maximum plate dissipation (Pmax) or the current limit
+   of the bench. It also skips the points where the valve is cut off.
+ - Optionally extrapolates: it fits the Koren triode model (the one used in SPICE models) to the
+   measured points and adds values below the lowest measured Va, above the highest one (up to the
+   maximum plate voltage of the valve) and up to Pmax. It shows the error of the fit against the
+   measured points, and the model parameters (MU, EX, KG1, KP, KVB).
+ - Writes one file, `NAME_date_valves_data.csv`, ready to be added to `valves_data.csv` of
+   loadline_plotter. Everything is under the same valve name: first the measured values, then the
+   extrapolated ones, each block after a comment (`# ==== ESTOS SON LOS VALORES MEDIDOS` /
+   `# ==== ESTOS SON LOS VALORES EXTRAPOLADOS con el modelo de Koren`). At the end, as a comment,
+   the line for `valves_specs.csv`, with mu and ra calculated from the measurement. It can add both
+   to the loadline_plotter files for you.
+
+### How it does it
+ - Bench: a homemade valve tester with a regulated plate supply selected with a rotary switch
+   (52 to 248 V, plus a variable position), an adjustable negative grid supply (0 to -23.6 V) and a
+   1 ohm resistor in the cathode. The Keithley measures the voltage on that resistor: 1 mV = 1 mA.
+   An external multimeter is used to set Vg and, if you want, to read the exact Va.
+ - The meter is used as in logger.py: RS-232 at 19200 baud, DC volts, 100 mV range, NPLC 10 and
+   autozero, for a steady reading. Each point is read until three readings in a row agree.
+ - The plate voltage is corrected for the voltage drop in the plate stopper and cathode resistors,
+   and in the regulator.
+ - The valves are configured at the top of the program, one tuple each: type, Pmax, maximum plate
+   voltage, mu, gm, grid step, most negative grid voltage, reference point and capacitances.
+ - While measuring, every reading is saved in a temporary file, in case the program is
+   interrupted. It is deleted when the result is exported.
+ - Answers at each point: ENTER measures; a number is the exact Va read with the external
+   multimeter; `s` skips the point; `n` skips the rest of the points at that Va; `q` stops and
+   exports what was measured.
+ - `python curve_tracer.py --extrapolar NAME_date_valves_data.csv` adds the extrapolation later,
+   from the measured values in that file.
+ - `SIM = 1` (default) simulates the valve and the meter, to try the program without equipment.
+   Set it to 0 to use the Keithley.
+ - loadline_plotter must sort the points of each curve by voltage (version of 2026-12-21 or later),
+   because a curve with extrapolated values is split in two lines.
 
 ## Screenshots
 ![demo image](screenshots/thdp.jpg)
