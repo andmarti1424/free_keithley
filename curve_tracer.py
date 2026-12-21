@@ -51,8 +51,10 @@ STEP_MARGIN = 1.15     # margen sobre la Ia estimada para el próximo punto
 
 # Tensiones de placa: posiciones fijas de S3 (V nominales). Se usan las que no superan VaMax.
 VA_POINTS = (52, 82, 100, 120, 150, 175, 201, 248)
-# Tensiones extra con S3 en VARIABLE (RV5). Ejemplo: (20, 35, 65). Vacío = ninguna.
-VA_VARIABLE = ()
+# Tensiones extra con S3 en VARIABLE (RV5): completan el codo de las curvas cercanas a Vg = 0.
+# Son objetivos para ajustar RV5: en el primer punto de cada una hay que escribir la Va medida en
+# J13/J14. El banco llega hasta ~12 V. Vacío = ninguna.
+VA_VARIABLE = (20, 35)
 
 # Válvulas: (tipo, Pmax W, VaMax V, mu, gm mA/V, paso Vg, Vg mínima, Va ref, Ia ref, Cga pF, CgAEA pF)
 #  - Pmax: disipación máxima de placa por sección. El programa no la deja superar.
@@ -363,7 +365,7 @@ def measure_va(meter, valve, va, vgs, data, rw, raw):
     print('\n' + '-' * 70)
     print('RV2 al máximo negativo.')
     if va not in VA_POINTS:
-        print('S3 en VARIABLE y RV5 hasta que J13/J14 marque ~%s V.' % fmt(va))
+        print('S3 en VARIABLE y RV5 hasta que el multímetro en J13/J14 marque unos %s V.' % fmt(va))
     else:
         print('S3 en %s V.' % fmt(va))
     cutoff = -va / valve['mu']
@@ -383,19 +385,32 @@ def measure_va(meter, valve, va, vgs, data, rw, raw):
                       % (fmt(vg), va_est * pred / 1000, valve['pmax']))
                 return
         while True:
-            how = 'con S3' if va in VA_POINTS else 'con S3 en VARIABLE + RV5'
-            s = ask('\n  Configurar: Va = %s V %s, Vg = %s V con RV2.\n'
-                    '    Número: valor exacto de Va medido en J13/J14 con el multímetro externo, y mide\n'
-                    '    ENTER:  medir Ia con el Keithley (usa la Va nominal o la última que escribiste)\n'
-                    '    s:      saltear este punto (sigue con la próxima Vg, misma Va)\n'
-                    '    n:      saltear los puntos que faltan a esta Va (pasa a la próxima Va)\n'
-                    '    q:      interrumpir la medición (exporta lo medido)\n'
-                    '  > ' % (fmt(va), how, fmt(vg)), '')
+            variable = va not in VA_POINTS
+            if variable:
+                setting = 'Va ≈ %s V con S3 en VARIABLE + RV5' % fmt(va)
+            else:
+                setting = 'Va = %s V con S3' % fmt(va)
+            if variable and va_ref is None:
+                enter_help = ('    ENTER:  no disponible en el primer punto de VARIABLE: escribí la Va medida\n')
+            else:
+                enter_help = ('    ENTER:  medir Ia con el Keithley (usa la Va nominal o la última que escribiste)\n')
+            prompt = ('\n  Configurar: %s, Vg = %s V con RV2.\n' % (setting, fmt(vg))
+                      + '    Número: valor exacto de Va medido en J13/J14 con el multímetro externo, y mide\n'
+                      + enter_help
+                      + '    s:      saltear este punto (sigue con la próxima Vg, misma Va)\n'
+                      + '    n:      saltear los puntos que faltan a esta Va (pasa a la próxima Va)\n'
+                      + '    q:      interrumpir la medición (exporta lo medido)\n'
+                      + '  > ')
+            s = ask(prompt, '')
             va_typed = None
             if s.lower() == 's':
                 break
             if s.lower() == 'n':
                 raise NextVa()
+            if not s and variable and va_ref is None:
+                print('    En la posición VARIABLE, escribí la Va que marca el multímetro en J13/J14 '
+                      '(por ejemplo %s).' % fmt(va + 0.4, 1))
+                continue
             if s:
                 try:
                     va_typed = num(s)

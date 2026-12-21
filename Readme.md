@@ -38,7 +38,7 @@ or..
 
 ```python curve_tracer.py```
 
-## curve_tracer.py: extra program for tracing curves of a valve using Akikaze tube tester
+## curve_tracer.py: plate curves of a valve
 ### Purpose
 Measure the plate (anode) curves of a real triode, Ia as a function of Va for several grid
 voltages, to use them in [loadline_plotter](https://github.com/andmarti1424/loadline_plotter)
@@ -64,7 +64,8 @@ line, gain and distortion that loadline_plotter calculates are those of the valv
 
 ### How it does it
  - Bench: a homemade valve tester with a regulated plate supply selected with a rotary switch
-   (52 to 248 V, plus a variable position), an adjustable negative grid supply (0 to -23.6 V) and a
+   (52 to 248 V, plus a variable position down to about 12 V), an adjustable negative grid supply
+   (0 to -23.6 V) and a
    1 ohm resistor in the cathode. The Keithley measures the voltage on that resistor: 1 mV = 1 mA.
    An external multimeter is used to set Vg and, if you want, to read the exact Va.
  - The meter is used as in logger.py: RS-232 at 19200 baud, DC volts, 100 mV range, NPLC 10 and
@@ -75,6 +76,9 @@ line, gain and distortion that loadline_plotter calculates are those of the valv
    voltage, mu, gm, grid step, most negative grid voltage, reference point and capacitances.
  - While measuring, every reading is saved in a temporary file, in case the program is
    interrupted. It is deleted when the result is exported.
+ - Plate voltages: the 8 fixed positions, and 20 and 35 V with the variable position, to measure
+   the knee of the curves close to Vg = 0 (`VA_POINTS` and `VA_VARIABLE`). In the variable
+   position the exact Va must be typed at the first point.
  - Answers at each point: ENTER measures; a number is the exact Va read with the external
    multimeter; `s` skips the point; `n` skips the rest of the points at that Va; `q` stops and
    exports what was measured.
