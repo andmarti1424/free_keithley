@@ -120,6 +120,14 @@ BUTTONS
   Single harmonic. Empty for THD+N). In a single harmonic, thd is the level
   of that harmonic. label is the text entered for the curve. If the meter
   could not measure a value because it was out of range, it says "overflow".
+- IMPORT: adds the curves of a file saved with EXPORT, so they can be seen
+  and compared again. They are added after the curves already drawn, up to
+  4, with new numbers, and their points can be read with the mouse as any
+  other curve. Files of older versions, without the columns type, freq,
+  harmonics and label, are accepted too: they are taken as THD.
+  As after measuring, the input signal can not be changed until CLEAR.
+  The Y axis uses the field "Max value in Y axis": change it and import
+  again if the curves do not fit.
 
 PLOT
 ----
@@ -295,6 +303,8 @@ class mclass:
         self.but_clear.pack(side=LEFT, padx=(0, 15))
         self.but_export = Button(footer, text="EXPORT", command=self.export, font=('Courier New', 18))
         self.but_export.pack(side=LEFT, padx=(0, 15))
+        self.but_import = Button(footer, text="IMPORT", command=self.import_csv, font=('Courier New', 18))
+        self.but_import.pack(side=LEFT, padx=(0, 15))
         self.but_help = Canvas(footer, width=36, height=36, highlightthickness=0, cursor='hand2', background=self.window['bg'])
         self.but_help.create_oval(2, 2, 34, 34, fill='#1C5AAC', outline='')
         self.but_help.create_text(18, 18, text='?', fill='white', font=('Courier New', 18, 'bold'))
@@ -355,13 +365,14 @@ class mclass:
             self.ser.bytesize=serial.EIGHTBITS
             self.ser.xonxoff=False
             self.ser.open()
+            # the same order as the version of 2024, that worked with the real meter: the display before *RST
+            self.send_cmd(self.display_cmd())
             self.send_cmd('*RST')
             self.send_cmd(':INITiate:CONTinuous OFF;:ABORt')
             self.send_cmd('*OPC?', TIMEOUT_CONNECT)
             resp = self.send_cmd('*IDN?', TIMEOUT_CONNECT)
             if DEBUG:
                 print('version: {}'.format(repr(resp)))
-            self.send_cmd(self.display_cmd())
             self.connected = True
             return True
         except KeithleyTimeout as e:
@@ -528,42 +539,48 @@ class mclass:
 
     #enable en setup internal SIG GEN
     def enable_siggen(self, p):
+        """The same commands and order as thd.py, that works with the real meter: the generator is configured and
+        turned on before setting up the distortion function"""
         if DEBUG: print("Setting up internal SIGGEN")
-        # twice before turning it on: if the command of the amplitude was lost, the output could be much higher.
-        # Do not ask the meter for these settings here: it stopped answering the next measurement
-        for i in range(2):
-            self.send_cmd(':OUTP:IMP HIZ') # set high impedance source
-            self.send_cmd(':OUTP:FREQ %g' % p['freq']) # set frequency in Hz
-            self.send_cmd(':OUTP:AMPL %.4f' % p['vin'][0]) # amplitude of the first point, in Vrms
-            self.send_cmd(':OUTP:CHAN2 ISINE') # select inverted sine
+        self.send_cmd(':OUTP:FREQ %s' % self.short(p['freq'])) #;set frequency in Hz
+        self.send_cmd(':OUTP:IMP HIZ') #;set high impedance source
+        self.send_cmd(':OUTP:AMPL %s' % self.short(p['vin'][0])) #;set amplitude in Vrms, the one of the first point
+        self.send_cmd(':OUTP:CHAN2 ISINE') #;select inverted sine
+        self.send_cmd(':OUTP ON') #;turn on source
 
     def set_siggen_amp(self, amp):
+        """Change the amplitude. The generator is already on"""
         if DEBUG: print("Setting SIGGEN amplitude to %s" % amp)
-        self.send_cmd(':OUTP:AMPL %.4f' % amp) #;set amplitude in Vrms
-        self.send_cmd(':OUTP ON') #;turn on source
+        self.send_cmd(':OUTP:AMPL %s' % self.short(amp)) #;set amplitude in Vrms
+
+    def short(self, value):
+        """Number without zeros at the end, as the version of 2024 sent it: 0.2, 1000"""
+        return ('%.4f' % value).rstrip('0').rstrip('.')
 
     def setup_thd_measurement(self, p):
         if DEBUG: print("setup THD measurement")
         self.send_cmd(':SENS:FUNC \'DIST\'')
         self.send_cmd(':SENS:DIST:TYPE ' + ('THDN' if p['mode'] == MODE_THDN else 'THD'))
         self.send_cmd(':SENS:DIST:HARM ' + "{0:02d}".format(p['top_harm']))
-        # the meter gives the single harmonics in dB
-        self.send_cmd(':UNIT:DIST ' + ('DB' if p['mode'] == MODE_SINGLE else 'PERC'))
+        self.send_cmd(':UNIT:DIST PERC')
         self.send_cmd(':SENS:DIST:SFIL NONE')
         self.send_cmd(':SENS:DIST:RANG:AUTO ON')
         self.send_cmd(':SENS:DIST:FREQ:AUTO ON')
 
     def measure_thd(self, p):
+        """As thd.py: unit, and then one reading"""
         if DEBUG: print("measure THD")
+        self.send_cmd(':UNIT:DIST PERC')
         # return dist in percent
         res = float(self.send_cmd(':READ?'))
-        if p['mode'] == MODE_SINGLE: res = self.db_to_percent(res)
         res = float(format(res, '.3f'))
         if DEBUG: print("% dist: " + str(res))
         return res
 
     def measure_harmonic(self, harm):
-        """Level of one harmonic of the last reading, in % of the fundamental. It does not measure again"""
+        """Level of one harmonic, in % of the fundamental. As thd.py: a reading in dB, and then the harmonic"""
+        self.send_cmd(':UNIT:DIST DB')
+        self.send_cmd(':READ?')
         res = self.db_to_percent(float(self.send_cmd(':SENS:DIST:HARM:MAGN? {h:02d},{h:02d}'.format(h=harm))))
         res = float(format(res, '.4f'))
         if DEBUG: print("%% harmonic %d: %s" % (harm, res))
@@ -659,7 +676,7 @@ class mclass:
     def set_controls(self, enabled):
         state = 'normal' if enabled else 'disabled'
         for c in (self.etr_load_impedance, self.etr_points, self.etr_maxy, self.etr_max_thd, self.etr_freq, self.etr_label,
-                  self.rad_thd, self.rad_thdn, self.rad_single, self.but_clear, self.but_export):
+                  self.rad_thd, self.rad_thdn, self.rad_single, self.but_clear, self.but_export, self.but_import):
             c.config(state = state)
         self.etr_harm_qty.config(state = 'disabled' if self.mode == MODE_THDN else state) # no effect in THD+N
         # all the curves must have the same input signal: once there is one, it can not be changed until CLEAR
@@ -689,9 +706,7 @@ class mclass:
         self.remove_aborted()
         self.types.append(params['name'])
         self.labels.append(params['label'])
-        label = "%d: %s, %g ohms, %g Hz" % (self.plots, self.types[-1], params['impedance'], params['freq'])
-        if params['label']: label += ", " + params['label'].replace('$', r'\$') # matplotlib takes $ as a formula
-        self.lines += self.ax.plot([], [], color=self.colors[self.plots], label=label)
+        self.add_line(params['impedance'], params['freq'])
         self.lines[-1].points = new.iloc[:0] # nothing measured yet
         self.draw_curves()
         self.set_yaxis(params['maxy'])
@@ -711,6 +726,84 @@ class mclass:
         self.worker = threading.Thread(target=self.measure_loop, args=(params,), daemon=True)
         self.worker.start()
         self.poll()
+
+    def add_line(self, impedance, freq):
+        """Line of the curve number self.plots, with its text in the legend. Its type and label are already in the lists"""
+        label = "%d: %s, %g ohms" % (self.plots, self.types[-1], impedance)
+        if freq == freq: label += ", %g Hz" % freq # an old file has no frequency (nan)
+        if self.labels[-1]: label += ", " + self.labels[-1].replace('$', r'\$') # matplotlib takes $ as a formula
+        self.lines += self.ax.plot([], [], color=self.colors[self.plots], label=label)
+
+    def import_csv(self):
+        """Add the curves of a file saved with EXPORT. Files of older versions, without the columns type, freq,
+        harmonics and label, are accepted too"""
+        if self.plots == 4:
+            messagebox.showerror("Import error", "There are already 4 curves. Please clear plot before importing.")
+            return
+        name = filedialog.askopenfilename(parent=self.window, title="Import",
+                                          filetypes=[("CSV file", "*.csv"), ("All files", "*")])
+        if not name: return # cancelled
+        try:
+            curves = self.read_csv(name)
+        except (OSError, UnicodeDecodeError, ValueError, pd.errors.ParserError, pd.errors.EmptyDataError) as e:
+            messagebox.showerror("Import error", "Could not import %s\n\n%s" % (name, e))
+            return
+        if len(curves) > 4 - self.plots:
+            messagebox.showerror("Import error", "The file has %d curves and there is room for %d more. "
+                                 "Use CLEAR first." % (len(curves), 4 - self.plots))
+            return
+        self.remove_aborted()
+        for points in curves:
+            first = points.iloc[0]
+            points['id'] = float(self.plots)
+            self.measurement = pd.concat([self.measurement, points], ignore_index=True) if len(self.measurement) else points
+            self.types.append(first['type'])
+            self.labels.append(first['label'])
+            self.add_line(first['impedance'], first['freq'])
+            self.lines[-1].points = points.reset_index(drop=True)
+            self.plots += 1
+        # the Y axis, with the max value of its field, as RUN does
+        try:
+            maxy = self.number(self.etr_maxy.get())
+            if 0 < maxy <= 100: self.set_yaxis(maxy)
+        except ValueError:
+            pass
+        self.draw_curves()
+        self.set_ylabel()
+        self.show_legend()
+        self.set_controls(True) # the input signal is locked, as after measuring a curve
+        self.str_details.set("Imported %d curve%s" % (len(curves), '' if len(curves) == 1 else 's'))
+
+    def read_csv(self, name):
+        """Curves of a file of EXPORT, as a list of tables with the columns of self.measurement. ValueError if the
+        file is not valid"""
+        table = pd.read_csv(name, dtype=str, keep_default_na=False)
+        missing = [c for c in ('id', 'vin', 'vout', 'thd', 'impedance') if c not in table.columns]
+        if missing: raise ValueError("It is not a file of EXPORT. Missing columns: " + ', '.join(missing))
+        for column, default in (('type', 'THD'), ('freq', ''), ('harmonics', ''), ('label', '')):
+            if column not in table.columns: table[column] = default
+        def number(row, column, empty_ok=False):
+            text = table.at[row, column].strip()
+            if text == 'overflow' and column in ('vout', 'thd'): return OVERFLOW
+            if text == '' and empty_ok: return np.nan
+            try:
+                value = float(text)
+            except ValueError:
+                raise ValueError("Line %d: the column %s is not a number: '%s'" % (row + 2, column, text)) # line 1 has the names
+            if not np.isfinite(value): raise ValueError("Line %d: the column %s is not a number: '%s'" % (row + 2, column, text))
+            if column == 'impedance' and value <= 0: raise ValueError("Line %d: the impedance must be greater than 0" % (row + 2))
+            return value
+        rows = []
+        for row in range(len(table)):
+            rows.append({'id': number(row, 'id'), 'vin': number(row, 'vin'),
+                         'vout': number(row, 'vout', True), 'thd': number(row, 'thd', True),
+                         'impedance': number(row, 'impedance'), 'type': table.at[row, 'type'].strip() or 'THD',
+                         'freq': number(row, 'freq', True), 'harmonics': table.at[row, 'harmonics'].strip(),
+                         'label': ' '.join(table.at[row, 'label'].split())})
+        data = pd.DataFrame(rows, columns=self.measurement.columns).dropna(subset=['vout', 'thd'])
+        if data.empty: raise ValueError("The file has no measured points.")
+        # each curve in the order of the file
+        return [data.loc[data['id'] == i].copy() for i in pd.unique(data['id'])]
 
     def poll(self):
         """Runs every POLL_TIME ms while measuring. Only redraws if there is something new"""
@@ -794,7 +887,8 @@ class mclass:
                         h3 = min(0.1 * thd + 0.7 * clipping, 0.9 * thd)
                         value = {2: (thd ** 2 - h3 ** 2) ** 0.5, 3: h3}.get(p['harm'], 0.1 * thd / p['harm'])
                 else:
-                    self.set_siggen_amp(vin)
+                    # the first point already has its amplitude, set before the distortion function, as thd.py does
+                    if vin != p['vin'][0]: self.set_siggen_amp(vin)
                     if self.stop_event.wait(SETTLE_TIME): raise Stopped()
                     #get thd in %
                     thd = self.measure_thd(p)
@@ -836,6 +930,23 @@ class mclass:
             self.send_cmd('*OPC?', TIMEOUT_CONNECT) # an answer means that the previous commands were processed
         except (KeithleyTimeout, serial.SerialException, OSError, ValueError):
             self.siggen_maybe_on = True
+            return
+        if self.worker_error: self.add_meter_errors()
+
+    def add_meter_errors(self):
+        """After a problem, ask the meter for its errors and add them to the message. Never stops the program"""
+        errors = []
+        try:
+            for i in range(10):
+                answer = self.send_cmd(':SYST:ERR?', TIMEOUT_CONNECT)
+                text = ','.join(answer) if isinstance(answer, list) else str(answer)
+                if text.lstrip('+').startswith('0'): break # no more errors
+                errors.append(text)
+        except (KeithleyTimeout, serial.SerialException, OSError):
+            errors.append("(could not read them)")
+        print("Errors of the meter:", errors or "none")
+        title, message = self.worker_error
+        self.worker_error = (title, message + "\n\nErrors of the meter: " + ('; '.join(errors) or 'none'))
 
     def plot(self):
         """Create the figure. It is done only once"""
@@ -1101,6 +1212,18 @@ window.mainloop()
 # CHANGES - 2026-12-20
 # - New field "label": optional text to identify the curve. It is shown in the legend and in the text of the mouse, and
 #   it is a new column of the exported file.
+# - If the meter stops answering, its error queue (:SYST:ERR?) is shown in the message and on the terminal.
+#
+# CHANGES - 2026-12-22
+# - The commands are sent in the same order as thd.py, that works with the real meter: the generator is configured,
+#   with the amplitude of the first point, and turned on before setting up the distortion function. Then, for each
+#   point, :UNIT:DIST PERC and :READ?. From the second point on, only the amplitude changes. The real meter stopped
+#   answering the first reading, with a beep, when the generator was turned on with the meter already in distortion.
+# - Single harmonic: as thd.py, :UNIT:DIST DB, :READ? and :SENS:DIST:HARM:MAGN?.
+# - New button IMPORT: adds the curves of a file saved with EXPORT, after the ones already drawn, up to 4. Files of
+#   older versions, with only id, vin, vout, thd and impedance, are taken as THD. If the file is not valid, a message
+#   says the line and the column.
 #
 # PENDING
+# - Check with the real meter that the sweep works with the new order of commands.
 # - Check Single harmonic with the real meter: with the same signal, it has to be equal to the one of thd.py.
