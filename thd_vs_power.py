@@ -1,7 +1,7 @@
 # some config
 PORT_LINUX = '/dev/ttyUSB0'
 PORT_WINDOWS = 'COM3' # see the number in the Device Manager, Ports (COM & LPT)
-SIM = 1
+SIM = 0
 DEBUG = 1
 DISPLAY = 0 # display on or off
 DEFAULT_HARMONIC = 2 # default harmonic to measure with 'Single harmonic'
@@ -113,6 +113,10 @@ BUTTONS
 - ABORT: interrupts the sweep and turns the generator off. Its points are
   discarded. The drawing stays until the next RUN.
 - CLEAR: deletes all the curves.
+- DELETE: deletes some of the curves. A window shows the drawn ones, to
+  choose which ones, or "all". None is chosen at first. The curves that
+  remain keep their order, but are numbered again from 0, with the colors
+  of those numbers. Deleting all of them is the same as CLEAR.
 - EXPORT: saves all the curves in a CSV file. Columns: id (number of the
   curve, as in the legend), vin and vout in Vrms, thd in %, impedance in
   ohms, type (THD, THD+N, or H2, H3... for a single harmonic), freq in Hz
@@ -121,9 +125,13 @@ BUTTONS
   of that harmonic. label is the text entered for the curve. If the meter
   could not measure a value because it was out of range, it says "overflow".
 - IMPORT: adds the curves of a file saved with EXPORT, so they can be seen
-  and compared again. They are added after the curves already drawn, up to
-  4, with new numbers, and their points can be read with the mouse as any
-  other curve. Files of older versions, without the columns type, freq,
+  and compared again. If the file has more than one curve, a window shows
+  them, with their numbers in the file, to choose which ones to import, or
+  "all". At first, all of them are chosen, or the first ones that fit.
+  The file can have any number of curves: only up to 4 can be drawn, so
+  choose which ones. If the list does not fit in the screen, it scrolls.
+  They are added after the curves already drawn, up to 4, with new
+  numbers, and their points can be read with the mouse as any other curve. Files of older versions, without the columns type, freq,
   harmonics and label, are accepted too: they are taken as THD.
   As after measuring, the input signal can not be changed until CLEAR.
   The Y axis uses the field "Max value in Y axis": change it and import
@@ -305,6 +313,8 @@ class mclass:
         self.but_export.pack(side=LEFT, padx=(0, 15))
         self.but_import = Button(footer, text="IMPORT", command=self.import_csv, font=('Courier New', 18))
         self.but_import.pack(side=LEFT, padx=(0, 15))
+        self.but_delete = Button(footer, text="DELETE", command=self.delete_curves, font=('Courier New', 18))
+        self.but_delete.pack(side=LEFT, padx=(0, 15))
         self.but_help = Canvas(footer, width=36, height=36, highlightthickness=0, cursor='hand2', background=self.window['bg'])
         self.but_help.create_oval(2, 2, 34, 34, fill='#1C5AAC', outline='')
         self.but_help.create_text(18, 18, text='?', fill='white', font=('Courier New', 18, 'bold'))
@@ -676,7 +686,7 @@ class mclass:
     def set_controls(self, enabled):
         state = 'normal' if enabled else 'disabled'
         for c in (self.etr_load_impedance, self.etr_points, self.etr_maxy, self.etr_max_thd, self.etr_freq, self.etr_label,
-                  self.rad_thd, self.rad_thdn, self.rad_single, self.but_clear, self.but_export, self.but_import):
+                  self.rad_thd, self.rad_thdn, self.rad_single, self.but_clear, self.but_export, self.but_import, self.but_delete):
             c.config(state = state)
         self.etr_harm_qty.config(state = 'disabled' if self.mode == MODE_THDN else state) # no effect in THD+N
         # all the curves must have the same input signal: once there is one, it can not be changed until CLEAR
@@ -748,10 +758,9 @@ class mclass:
         except (OSError, UnicodeDecodeError, ValueError, pd.errors.ParserError, pd.errors.EmptyDataError) as e:
             messagebox.showerror("Import error", "Could not import %s\n\n%s" % (name, e))
             return
-        if len(curves) > 4 - self.plots:
-            messagebox.showerror("Import error", "The file has %d curves and there is room for %d more. "
-                                 "Use CLEAR first." % (len(curves), 4 - self.plots))
-            return
+        if len(curves) > 1:
+            curves = self.choose_curves(curves, 4 - self.plots)
+            if not curves: return # cancelled
         self.remove_aborted()
         for points in curves:
             first = points.iloc[0]
@@ -773,6 +782,112 @@ class mclass:
         self.show_legend()
         self.set_controls(True) # the input signal is locked, as after measuring a curve
         self.str_details.set("Imported %d curve%s" % (len(curves), '' if len(curves) == 1 else 's'))
+
+    def curve_text(self, points):
+        """Description of a curve of a file, with its number in the file"""
+        first = points.iloc[0]
+        text = "%g: %s, %g ohms" % (first['id'], first['type'], first['impedance'])
+        if first['freq'] == first['freq']: text += ", %g Hz" % first['freq'] # an old file has no frequency (nan)
+        if first['label']: text += ", " + first['label']
+        return text + " (%d points)" % len(points)
+
+    def choose_curves(self, curves, room, delete=False):
+        """Window to choose curves: the ones of a file to import, or the drawn ones to delete. Returns the chosen ones,
+        or [] if cancelled"""
+        win = self.import_window = Toplevel(self.window)
+        win.title("Delete" if delete else "Import")
+        win.transient(self.window)
+        win.resizable(False, False)
+        font = ('Courier New', 14)
+        Label(win, text="Choose the curves to delete." if delete else
+              "Choose the curves to import. There is room for %d more." % room, font=font).pack(anchor='w', padx=15, pady=(15, 10))
+        # to import, at first all of them, or the first ones that fit. To delete, none
+        self.import_vars = [IntVar(value = 1 if i < room and not delete else 0) for i in range(len(curves))]
+        self.import_all = IntVar()
+        message = StringVar()
+        chosen = []
+        def update():
+            n = sum(v.get() for v in self.import_vars)
+            self.import_all.set(1 if n == len(curves) else 0)
+            self.import_ok.config(state = 'normal' if 0 < n <= room else 'disabled')
+            message.set("Only %d can be imported. Use CLEAR first to import more." % room if n > room else
+                        "Choose at least one curve." if n == 0 else "")
+        def choose_all():
+            for v in self.import_vars: v.set(self.import_all.get())
+            update()
+        def accept():
+            chosen.extend(c for c, v in zip(curves, self.import_vars) if v.get())
+            win.destroy()
+        Checkbutton(win, text="all", variable=self.import_all, command=choose_all, font=font).pack(anchor='w', padx=15)
+        # the list scrolls if it does not fit in the screen
+        area = Frame(win)
+        canvas = Canvas(area, highlightthickness=0)
+        inside = Frame(canvas)
+        for points, var in zip(curves, self.import_vars):
+            Checkbutton(inside, text=self.curve_text(points), variable=var, command=update, font=font).pack(anchor='w')
+        canvas.create_window(0, 0, window=inside, anchor='nw')
+        inside.update_idletasks()
+        height = min(inside.winfo_reqheight(), win.winfo_screenheight() - 280)
+        canvas.config(width=inside.winfo_reqwidth(), height=height, scrollregion=(0, 0, inside.winfo_reqwidth(), inside.winfo_reqheight()))
+        canvas.pack(side=LEFT)
+        if height < inside.winfo_reqheight():
+            bar = Scrollbar(area, command=canvas.yview)
+            canvas.config(yscrollcommand=bar.set)
+            bar.pack(side=RIGHT, fill=Y)
+            # mouse wheel: Linux sends buttons 4 and 5, Windows MouseWheel
+            win.bind('<Button-4>', lambda e: canvas.yview_scroll(-1, 'units'))
+            win.bind('<Button-5>', lambda e: canvas.yview_scroll(1, 'units'))
+            win.bind('<MouseWheel>', lambda e: canvas.yview_scroll(-1 if e.delta > 0 else 1, 'units'))
+        area.pack(anchor='w', padx=(45, 15))
+        Label(win, textvariable=message, font=('Courier New', 12), foreground='red').pack(anchor='w', padx=15, pady=(10, 0))
+        buttons = Frame(win)
+        self.import_ok = Button(buttons, text="DELETE" if delete else "IMPORT", command=accept, font=font)
+        self.import_ok.pack(side=LEFT, padx=(0, 15))
+        Button(buttons, text="CANCEL", command=win.destroy, font=font).pack(side=LEFT)
+        buttons.pack(pady=15)
+        win.bind('<Escape>', lambda e: win.destroy())
+        update()
+        win.wait_visibility()
+        win.grab_set() # the main window does not respond until it is closed
+        win.wait_window()
+        return chosen
+
+    def delete_curves(self):
+        """Delete the curves chosen in a window. The others keep their order, with numbers from 0 again"""
+        if not self.plots:
+            messagebox.showerror("Delete error", "No curves to delete")
+            return
+        chosen = self.choose_curves([line.points for line in self.lines], self.plots, delete=True)
+        if not chosen: return # cancelled
+        keep = [line for line in self.lines if not any(line.points is c for c in chosen)]
+        if not keep:
+            self.clear() # the same as CLEAR
+            self.str_details.set("Deleted all the curves")
+            return
+        types, labels = self.types, self.labels
+        for line in self.lines: line.remove()
+        self.lines, self.types, self.labels, self.plots = [], [], [], 0
+        tables = []
+        for line in keep:
+            i = int(line.points['id'].iloc[0])
+            points = line.points.copy()
+            points['id'] = float(self.plots)
+            tables.append(points)
+            self.types.append(types[i])
+            self.labels.append(labels[i])
+            first = points.iloc[0]
+            self.add_line(first['impedance'], first['freq']) # its new number and color
+            self.lines[-1].points = points.reset_index(drop=True)
+            self.plots += 1
+        self.measurement = pd.concat(tables, ignore_index=True)
+        self.txt_coordinates.config(state='normal')
+        self.txt_coordinates.delete('1.0', END)
+        self.txt_coordinates.config(state='disabled')
+        self.draw_curves()
+        self.set_ylabel()
+        self.show_legend()
+        self.set_controls(True)
+        self.str_details.set("Deleted %d curve%s" % (len(chosen), '' if len(chosen) == 1 else 's'))
 
     def read_csv(self, name):
         """Curves of a file of EXPORT, as a list of tables with the columns of self.measurement. ValueError if the
@@ -1223,6 +1338,11 @@ window.mainloop()
 # - New button IMPORT: adds the curves of a file saved with EXPORT, after the ones already drawn, up to 4. Files of
 #   older versions, with only id, vin, vout, thd and impedance, are taken as THD. If the file is not valid, a message
 #   says the line and the column.
+# - If the file has more than one curve, IMPORT shows them in a window, to choose which ones are imported, with a check
+#   for each one and one for all of them. It does not allow choosing more than the ones that fit. The file can have
+#   more than 4 curves: the list scrolls if it does not fit in the screen.
+# - New button DELETE: deletes the curves chosen in the same kind of window, or all of them. The others are numbered
+#   again from 0.
 #
 # PENDING
 # - Check with the real meter that the sweep works with the new order of commands.
