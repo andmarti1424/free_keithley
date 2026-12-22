@@ -6,10 +6,10 @@ DEBUG = 1
 DISPLAY = 0 # display on or off
 DEFAULT_HARMONIC = 2 # default harmonic to measure with 'Single harmonic'
 DEFAULT_QTY_HARM = 8 # default number of harmonics to use for THD measurement of each freq.
-DEFAULT_VIN_MIN = 0.1
+DEFAULT_VIN_MIN = 0.01
 DEFAULT_VIN_MAX = 1.5
 DEFAULT_POINTS = 40
-DEFAULT_LOAD_IMPEDANCE = 8
+DEFAULT_LOAD_IMPEDANCE = 8.02
 DEFAULT_MAXY = 5 # default max value for Y axis in %
 DEFAULT_FREQ = 1000
 DEFAULT_MAX_THD = 10 # in %. The sweep stops if the measured value is higher
@@ -1338,6 +1338,7 @@ window.mainloop()
 # - New button IMPORT: adds the curves of a file saved with EXPORT, after the ones already drawn, up to 4. Files of
 #   older versions, with only id, vin, vout, thd and impedance, are taken as THD. If the file is not valid, a message
 #   says the line and the column.
+# - The default min input signal is 0.01 Vrms (it was 0.1 Vrms).
 # - If the file has more than one curve, IMPORT shows them in a window, to choose which ones are imported, with a check
 #   for each one and one for all of them. It does not allow choosing more than the ones that fit. The file can have
 #   more than 4 curves: the list scrolls if it does not fit in the screen.
