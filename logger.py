@@ -7,7 +7,9 @@
 SIM = 0 # do not interact with equipment, just sim data
 DEBUG = 0 # print debug data on terminal
 DISPLAY = 0 # display on or off
-WINDOW_TIME = 3000 # in ms
+WINDOW_TIME = 3000 # in ms. For readings/sec
+VIEW_WIDTHS = (('3 s', 3), ('10 s', 10), ('1 min', 60), ('5 min', 300), ('all', None)) # time shown in the plot, in s
+VIEW_WIDTH = '3 s' # default
 REFRESH_TIME = 0.05 # in seconds. Used only on simulation
 PORT_LINUX = '/dev/ttyUSB0'
 PORT_WINDOWS = 'COM3' # see the number in the Device Manager, Ports (COM & LPT)
@@ -35,7 +37,7 @@ import matplotlib
 matplotlib.use('TkAgg')
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-from matplotlib.ticker import AutoMinorLocator
+from matplotlib.ticker import AutoMinorLocator, Locator, FuncFormatter
 from tkinter import *
 from tkinter import filedialog, messagebox
 import serial
@@ -107,10 +109,35 @@ MOUSE
 - Out of the plot, the mark stays on the last reading, also in SAVE PNG.
 - Right click: removes the mark.
 
+MOVING ALONG THE PLOT
+---------------------
+Under the plot:
+- view: the time shown in the plot: 3 s, 10 s, 1 min, 5 min, or all the
+  readings since START or CLEAR. No readings are lost in any case.
+- |< and >|: go to the beginning or to the end of the readings.
+- -1m, -1s, +1s, +1m: go back or forward 1 minute or 1 second.
+- To the right, the part shown and the total: "12:30-12:33 / 15:00".
+While measuring, the plot follows the last readings. Going back stops it
+there, to look at something, while the readings go on. >| (or moving
+forward up to the end) follows the last readings again. With "all", the
+buttons are disabled, because everything is shown.
+The statistics (max, min, avg, std, readings) are of the part shown.
+
+TIME AXIS
+---------
+In minutes and seconds (m:ss), and hours from 1 hour (h:mm:ss), at
+round steps: 1, 2, 5, 10, 15 or 30 seconds, 1, 2, 5, 10, 15 or 30
+minutes... With 3 s on screen, tenths of a second too (0:12.5). EXPORT
+and IMPORT still use ms in the file.
+
+ELAPSED TIME
+------------
+- Under the X axis, at the left: the time since START or CLEAR, in
+  minutes and seconds (hours too after 1 hour). It is useful to know when
+  to stop, for example after 15 minutes. With STOP it keeps the last time.
+
 CHECKBOXES
 ----------
-- Moving window: on, only the last 3 seconds are shown. Off, everything
-  since START or CLEAR is shown. No readings are lost either way.
 - debug: prints the serial port traffic on the terminal.
 - VFD display: turns the display of the meter on or off. It is always
   turned back on when leaving the program.
@@ -119,10 +146,14 @@ BUTTONS
 -------
 - START / STOP: starts or ends a measurement. START deletes the previous
   readings, so use EXPORT or SAVE PNG first if you need them.
-- CLEAR: deletes the readings and starts again from 0 ms, without
+- CLEAR: deletes the readings and starts again from 0:00, without
   stopping the measurement.
 - EXPORT: saves all the readings since START or CLEAR to logger.csv,
   replacing the previous file. Not available while measuring.
+- IMPORT: opens a file saved with EXPORT and shows its readings, instead
+  of the ones on screen, to look at them again with the buttons under
+  the plot, or save them as an image. Not available while measuring.
+  START deletes them, as with any other readings.
 - SAVE PNG: saves the plot, as it looks when clicked, to an image. It
   asks for the file name and also works while measuring.
 - QUIT: stops measuring, closes the serial port and exits.
@@ -157,6 +188,36 @@ class Readings:
     @property
     def value(self):
         return self._value[:self.n]
+
+
+def hms(ms):
+    """Time in ms as minutes:seconds, or hours:minutes:seconds from 1 hour"""
+    s = max(0, int(ms // 1000))
+    return "%d:%02d:%02d" % (s // 3600, s // 60 % 60, s % 60) if s >= 3600 else "%d:%02d" % (s // 60, s % 60)
+
+
+class TimeLocator(Locator):
+    """Ticks of the time axis (in ms) at round seconds and minutes: 0:15, 0:30, 1:00, 2:00..."""
+    STEPS = (100, 200, 500, 1000, 2000, 5000, 10000, 15000, 30000, 60000, 120000, 300000, 600000, 900000,
+             1800000, 3600000, 7200000, 18000000, 36000000)
+    def __call__(self):
+        low, high = sorted(self.axis.get_view_interval())
+        step = next((s for s in self.STEPS if (high - low) / s <= 8), self.STEPS[-1])
+        self.step = step
+        return np.arange(np.ceil(low / step) * step, high + step / 2, step)
+
+
+def time_tick(ms, _):
+    """Text of a tick of the time axis: minutes:seconds, with tenths for steps under 1 second"""
+    tenths = getattr(time_locator, 'step', 1000) < 1000
+    sign = '-' if ms < -0.5 else ''
+    ms = abs(ms)
+    text = hms(ms)
+    if tenths: text += ".%d" % (round(ms / 100) % 10)
+    return sign + text
+
+
+time_locator = TimeLocator()
 
 
 def decimate(x, y):
@@ -234,14 +295,6 @@ class mclass:
         footer.pack(side=BOTTOM, fill=X, padx=10, pady=10)
         fm = Frame(footer)
 
-        #moving window checkbox
-        self.lbl_moving = Label(fm, text="Moving window", font=('Courier New', 12), fg='#1C5AAC', wraplength=150, justify='right', background=self.window['bg'])
-        self.chk_moving_var = IntVar()
-        self.chk_moving = Checkbutton(fm, command=self.redraw, variable=self.chk_moving_var, onvalue=1, offvalue=0, width=3, anchor='w')
-        self.chk_moving.select()
-        self.lbl_moving.pack(side=LEFT)
-        self.chk_moving.pack(side=LEFT)
-
         # VFD display
         self.lbl_display = Label(fm, text="VFD display", font=('Courier New', 12), wraplength=150, justify='right', background=self.window['bg'])
         self.chk_display_var = IntVar()
@@ -267,6 +320,8 @@ class mclass:
         self.button_clear.pack(side=LEFT, padx=(0, 15))
         self.but_export = Button(footer, text="EXPORT", command=self.export, font=('Courier New', 18))
         self.but_export.pack(side=LEFT, padx=(0, 15))
+        self.but_import = Button(footer, text="IMPORT", command=self.import_csv, font=('Courier New', 18))
+        self.but_import.pack(side=LEFT, padx=(0, 15))
         self.but_png = Button(footer, text="SAVE PNG", command=self.save_png, font=('Courier New', 18))
         self.but_png.pack(side=LEFT, padx=(0, 15))
         self.button_help = Canvas(footer, width=36, height=36, highlightthickness=0, cursor='hand2')
@@ -281,7 +336,9 @@ class mclass:
         self.fig.set_facecolor([c / 65535 for c in window.winfo_rgb(window['bg'])])
         self.ax = self.fig.add_subplot(111)
         self.ax.set_facecolor('xkcd:black')
-        self.ax.set_xlabel('time, ms', fontsize=20, loc='right')
+        self.ax.set_xlabel('time, m:ss', fontsize=20, loc='right')
+        self.ax.xaxis.set_major_locator(time_locator)
+        self.ax.xaxis.set_major_formatter(FuncFormatter(time_tick))
         self.ax.set_ylabel('level, Vdc', fontsize=20, loc='center')
         self.ax.grid(visible=True, which="both", axis='both', color='slategray', linestyle='--', linewidth=0.7)
         self.ax.tick_params(labeltop=False, labelright=True)
@@ -292,9 +349,30 @@ class mclass:
         # mark on the reading closest to the mouse, same style as in fft.py
         self.vline = self.ax.axvline(x=0, color='red', ls=':', lw=2, visible=False)
         self.annotate = self.ax.annotate("", xy=(0, 0), color='cyan', fontsize=12, visible=False)
+        # elapsed time, under the X axis: at the left, at the height of the label of the axis, which always fits
+        self.elapsed = self.ax.annotate("", xy=(0, 0), xycoords=('axes fraction', self.ax.xaxis.label),
+                                        ha='left', va='bottom', fontsize=20)
         self.mouse_x = None     # in pixels, while the mouse is over the plot
         self.marked_ms = None   # time of the marked reading
         self.canvas = FigureCanvasTkAgg(self.fig, master=window)
+
+        # under the plot: time shown, buttons to move, and where the plot is in the whole log
+        self.view_end = None # ms of the right edge of the plot. None: it follows the last reading
+        self.nav = Frame(window)
+        font = ('Courier New', 14 if window.winfo_screenwidth() >= 1600 else 12)
+        Label(self.nav, text="view", font=font, fg='#1C5AAC').pack(side=LEFT)
+        self.view_var = StringVar(value=VIEW_WIDTH)
+        self.opt_view = OptionMenu(self.nav, self.view_var, *[name for name, _ in VIEW_WIDTHS], command=lambda _: self.move(0))
+        self.opt_view.config(font=font, width=5)
+        self.opt_view.pack(side=LEFT, padx=(5, 10))
+        self.nav_buttons = []
+        for text, action in (("|<", self.go_start), ("-1m", lambda: self.move(-60000)), ("-1s", lambda: self.move(-1000)),
+                             ("+1s", lambda: self.move(1000)), ("+1m", lambda: self.move(60000)), (">|", self.go_end)):
+            b = Button(self.nav, text=text, command=action, font=font, padx=4)
+            b.pack(side=LEFT, padx=(0, 4))
+            self.nav_buttons.append(b)
+        self.lbl_position = Label(self.nav, text="", font=font, fg='#1C5AAC')
+        self.lbl_position.pack(side=LEFT, padx=(10, 0))
         self.canvas.mpl_connect('motion_notify_event', self.mouse_move)
         self.canvas.mpl_connect('axes_leave_event', self.mouse_leave)
         self.canvas.mpl_connect('button_press_event', self.mouse_click)
@@ -543,20 +621,29 @@ class mclass:
         self.running = True
         self.button_start['text'] = "STOP "
         self.but_export.config(state = 'disabled')
-        if not self.plot_packed:
-            self.canvas.get_tk_widget().place(x=590, y=80, relwidth=1, width=-600, relheight=1, height=-160)
-            self.plot_packed = True
+        self.but_import.config(state = 'disabled')
+        self.show_plot()
 
         self.data = Readings()
         self.marked_ms = None
+        self.view_end = None
         self.offset_ms = 0
+        self.redraw()
         self.worker_error = None
         self.cmd_queue = queue.Queue() # drop commands left over if the last run ended with an error
         self.stop_event.clear()
         self.plot_start_time = time.perf_counter()
+        self.show_elapsed()
         self.worker = threading.Thread(target=self.measure_loop, daemon=True)
         self.worker.start()
         self.poll()
+
+    def show_plot(self):
+        """The plot appears with the first START or IMPORT"""
+        if not self.plot_packed:
+            self.canvas.get_tk_widget().place(x=590, y=80, relwidth=1, width=-600, relheight=1, height=-210)
+            self.nav.place(x=600, rely=1, y=-122)
+            self.plot_packed = True
 
     def poll(self):
         """Runs every REDRAW_TIME ms while measuring: takes the new readings and redraws"""
@@ -572,6 +659,7 @@ class mclass:
                 new = True
         if new:
             self.redraw()
+        self.show_elapsed()
 
         if finished:
             self.poll_id = None
@@ -584,6 +672,7 @@ class mclass:
         self.running = False
         self.button_start.config(text="START", state='normal')
         self.but_export.config(state = 'normal')
+        self.but_import.config(state = 'normal')
         if self.worker_error:
             self.close_serial() # next START connects again
             messagebox.showerror(*self.worker_error)
@@ -594,12 +683,62 @@ class mclass:
                 self.close_serial()
                 messagebox.showerror("Serial error", "Connection lost.\n\n%s" % e)
 
+    def show_elapsed(self):
+        """Time since START or CLEAR, while measuring. It stops with STOP, and is deleted by CLEAR when stopped"""
+        if self.running:
+            text = "elapsed: " + hms((time.perf_counter() - self.plot_start_time) * 1000 - self.offset_ms)
+        elif self.data.n:
+            return # stopped: it keeps the last time
+        else:
+            text = ""
+        if self.elapsed.get_text() != text:
+            self.elapsed.set_text(text)
+            self.canvas.draw_idle()
+
     def visible_data(self):
+        """Readings inside the time shown in the plot"""
         ms, value = self.data.ms, self.data.value
-        if self.chk_moving_var.get() and len(ms):
-            first = np.searchsorted(ms, ms[-1] - WINDOW_TIME)
-            return ms[first:], value[first:]
-        return ms, value
+        width = self.view_width()
+        if width is None or not len(ms): return ms, value
+        end = ms[-1] if self.view_end is None else self.view_end
+        first, last = np.searchsorted(ms, end - width), np.searchsorted(ms, end, side='right')
+        return ms[first:last], value[first:last]
+
+    def view_width(self):
+        """Time shown in the plot, in ms, or None for all"""
+        s = dict(VIEW_WIDTHS)[self.view_var.get()]
+        return None if s is None else s * 1000
+
+    def move(self, delta):
+        """Moves the plot delta ms. At the end, it follows the new readings again"""
+        width = self.view_width()
+        ms = self.data.ms
+        if width is not None and len(ms):
+            end = (ms[-1] if self.view_end is None else self.view_end) + delta
+            end = max(end, min(ms[0] + width, ms[-1])) # not before the first reading
+            self.view_end = None if end >= ms[-1] else end
+        else:
+            self.view_end = None
+        self.redraw()
+
+    def go_start(self):
+        if self.data.n: self.move(-self.data.ms[-1] - 1)
+
+    def go_end(self):
+        self.view_end = None
+        self.redraw()
+
+    def show_position(self):
+        """Where the plot is in the whole log, and the buttons to move"""
+        width = self.view_width()
+        for b in self.nav_buttons: b.config(state = 'disabled' if width is None else 'normal')
+        ms = self.data.ms
+        if not len(ms):
+            self.lbl_position.config(text="")
+            return
+        end = ms[-1] if self.view_end is None or width is None else self.view_end
+        start = ms[0] if width is None else max(ms[0], end - width)
+        self.lbl_position.config(text="%s-%s / %s" % (hms(start), hms(end), hms(ms[-1])))
 
     def redraw(self):
         ms, value = self.visible_data()
@@ -610,6 +749,7 @@ class mclass:
         self.mark_reading()
         self.canvas.draw_idle()
         self.update_measurements(value)
+        self.show_position()
 
     #### mouse
     def mouse_move(self, event):
@@ -661,7 +801,9 @@ class mclass:
             self.offset_ms = round((time.perf_counter() - self.plot_start_time) * 1000)
         self.data = Readings()
         self.marked_ms = None
+        self.view_end = None
         self.redraw()
+        self.show_elapsed()
 
     def update_measurements(self, value):
         """Statistics of the data shown on screen"""
@@ -722,6 +864,50 @@ class mclass:
             messagebox.showerror("Export error", str(e))
         else:
             messagebox.showinfo("Export", "Export completed - %s" % 'logger.csv')
+
+    def import_csv(self):
+        """Replaces the readings with the ones of a file saved with EXPORT, to see them again"""
+        name = filedialog.askopenfilename(parent=self.window, title="Import", initialfile='logger.csv',
+                                          filetypes=[("CSV file", "*.csv"), ("All files", "*")])
+        if not name: return # cancelled
+        try:
+            data = self.read_csv(name)
+        except (OSError, UnicodeDecodeError, ValueError, csv.Error) as e:
+            messagebox.showerror("Import error", "Could not import %s\n\n%s" % (name, e))
+            return
+        self.show_plot()
+        self.data = data
+        self.offset_ms = 0
+        self.marked_ms = None
+        self.view_end = None
+        self.redraw()
+        self.elapsed.set_text("elapsed: " + hms(data.ms[-1]))
+        self.canvas.draw_idle()
+
+    def read_csv(self, name):
+        """Readings of a file of EXPORT. ValueError if it is not valid"""
+        data = Readings()
+        with open(name, newline='') as f:
+            rows = csv.reader(f)
+            header = [c.strip() for c in next(rows, [])]
+            if header[:2] != ['ms', 'value']:
+                raise ValueError("It is not a file of EXPORT: the first line must be ms,value")
+            last = None
+            for line, row in enumerate(rows, start=2):
+                if not row or not ''.join(row).strip(): continue # empty line
+                if len(row) < 2: raise ValueError("Line %d: it must have ms and value" % line)
+                try:
+                    ms, value = float(row[0]), float(row[1])
+                except ValueError:
+                    raise ValueError("Line %d: it is not a number: %s" % (line, ','.join(row)))
+                if not np.isfinite(ms) or np.isinf(value): # nan is a reading with overflow
+                    raise ValueError("Line %d: it is not a valid number: %s" % (line, ','.join(row)))
+                if last is not None and ms < last:
+                    raise ValueError("Line %d: the time goes back (%g ms after %g ms)" % (line, ms, last))
+                last = ms
+                data.append(ms, value)
+        if not data.n: raise ValueError("The file has no readings.")
+        return data
 
     def quit(self):
         """QUIT button and window X"""
@@ -825,3 +1011,16 @@ if __name__ == '__main__':
 #   with fft.py. The readings are not slower, because :READ? has an answer.
 # - The settings are sent twice when connecting, in case one is lost.
 # - Fixed: the text of the mouse was not shown if 0 V was out of the Y axis, for example with a steady voltage.
+#
+# CHANGES - 2026-12-23
+# - The elapsed time since START or CLEAR is shown under the X axis, at the left, as minutes:seconds (and hours after
+#   1 hour). It is updated every REDRAW_TIME, even when no reading arrives, and it keeps the last time after STOP.
+# - The checkbox "Moving window" was replaced by "view" under the plot, with the time shown: 3 s (the same as the
+#   moving window on, and the default), 10 s, 1 min, 5 min or all (the same as off).
+# - Buttons under the plot to move along the readings: beginning, -1 min, -1 s, +1 s, +1 min and end, and the part
+#   shown and the total time, as "12:30-12:33 / 15:00". While measuring, going back stops the plot there, and the
+#   end follows the last readings again.
+# - New button IMPORT: shows the readings of a file saved with EXPORT, instead of the ones on screen. If the file is
+#   not valid, a message says the line.
+# - The time axis is in minutes and seconds (m:ss, h:mm:ss from 1 hour), at round steps, with tenths of a second when
+#   the steps are shorter than 1 s. Before it was in ms, and long logs showed numbers such as 3.72 1e6.
