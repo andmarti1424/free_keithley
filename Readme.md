@@ -90,7 +90,7 @@ line, gain and distortion that loadline_plotter calculates are those of the valv
    because a curve with extrapolated values is split in two lines.
 
 ## Screenshots
-![demo image](screenshots/thdp.jpg)
+![demo image](screenshots/thdp.png)
 ![demo image](screenshots/thdf.jpg)
 ![demo image](screenshots/freq_resp.jpg)
 ![demo image](screenshots/logger2.png)
