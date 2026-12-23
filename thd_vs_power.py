@@ -9,14 +9,16 @@ DEFAULT_QTY_HARM = 8 # default number of harmonics to use for THD measurement of
 DEFAULT_VIN_MIN = 0.01
 DEFAULT_VIN_MAX = 1.5
 DEFAULT_POINTS = 40
-DEFAULT_LOAD_IMPEDANCE = 8.02
+DEFAULT_LOAD_IMPEDANCE = 8
 DEFAULT_MAXY = 5 # default max value for Y axis in %
+THD_LOG = 1 # THD axis logarithmic (1) or linear from 0 (0), at start. The check "THD log" changes it
 DEFAULT_FREQ = 1000
 DEFAULT_MAX_THD = 10 # in %. The sweep stops if the measured value is higher
 SETTLE_TIME = 0.3 # in seconds, between changing the amplitude and measuring, so the amplifier can settle
 MAX_VIN = 2 # in Vrms. Safety limit for the output of the generator
 VPP_PER_VRMS = 2 * 2 ** 0.5 # only for a sine wave
 MAX_POINTS = 500
+MAX_CURVES = 6 # curves that can be drawn together. Each one needs a color in colors and colors_det
 MAX_LABEL = 30 # characters of the label of a curve
 MAX_HARM = 64 # highest harmonic that the meter can measure...
 MAX_HARM_FREQ = 50000 # ...and its highest frequency, in Hz
@@ -50,7 +52,7 @@ from tkinter import *
 from tkinter import ttk
 from tkinter import messagebox, filedialog
 from matplotlib.figure import Figure
-from matplotlib.ticker import AutoMinorLocator, LogLocator, MaxNLocator, NullFormatter
+from matplotlib.ticker import AutoMinorLocator, LogLocator, NullFormatter, ScalarFormatter
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
 PORT = PORT_WINDOWS if sys.platform == 'win32' else PORT_LINUX
@@ -93,8 +95,8 @@ FIELDS
   With 3, only the 3rd one. The meter measures up to 50 kHz. To compare the
   2nd with the 3rd, make one curve of each. They are called H2 and H3.
   THD and Single harmonic keep their own value of this field.
-- max value in Y axis: only changes the plot, not the measurement. It is
-  applied in the next RUN. Use a low one, as 0.5, to see a small harmonic.
+- max value in Y axis: top of the distortion axis. It only changes the
+  plot, not the measurement, and it is applied as soon as it is typed.
 - stop if THD exceeds: safety limit. If a point is above it, the sweep
   ends and the generator is turned off. The points already measured are
   kept, including that one. It applies to the type selected, THD or THD+N.
@@ -128,27 +130,29 @@ BUTTONS
   and compared again. If the file has more than one curve, a window shows
   them, with their numbers in the file, to choose which ones to import, or
   "all". At first, all of them are chosen, or the first ones that fit.
-  The file can have any number of curves: only up to 4 can be drawn, so
+  The file can have any number of curves: only up to 6 can be drawn, so
   choose which ones. If the list does not fit in the screen, it scrolls.
-  They are added after the curves already drawn, up to 4, with new
+  They are added after the curves already drawn, up to 6, with new
   numbers, and their points can be read with the mouse as any other curve. Files of older versions, without the columns type, freq,
   harmonics and label, are accepted too: they are taken as THD.
   As after measuring, the input signal can not be changed until CLEAR.
-  The Y axis uses the field "Max value in Y axis": change it and import
-  again if the curves do not fit.
+  The top of the Y axis is the field "max value in Y axis": change it if
+  the curves do not fit.
 
 PLOT
 ----
-- Up to 4 curves can be compared. After that, use CLEAR.
-- The curve is read in the three axes: below, the power; to the right, the
-  distortion; and to the left, in green, the input signal in Vrms. From any
-  place of the curve, go straight down, right and left.
-- So the numbers of the left axis are not equally spaced: each one is at the
-  height where the curve has that input signal.
-- With several curves, the left axis is the one of the last curve. To see
-  the input signal of the others, use the mouse.
-- If the distortion falls before it rises, as THD+N does with low signals
-  because of the noise, the left axis only shows the part where it rises.
+- "max value in Y axis" changes the Y axis as soon as it is typed, also
+  with curves already drawn. A value that is not valid is ignored until
+  it is corrected.
+- Up to 6 curves can be compared. After that, use CLEAR or DELETE.
+- Below, the power. To the right, the distortion, up to "max value in Y
+  axis". The check "THD log", at the bottom right, chooses its scale:
+  - on: logarithmic, from the whole decade under the lowest distortion of
+    the curves (0.01 %, 0.001 %...). Small and large distortions can be
+    read, and a THD that doubles always rises the same height.
+  - off: linear, from 0.
+  It only changes the plot, so it can be changed at any moment.
+- The input signal of each curve is in the text under the plot.
 - All the curves have the same input signal: after the first one, its min
   and max can not be changed. CLEAR enables them again.
 - The legend shows the number of each curve, and what it was measured
@@ -158,9 +162,7 @@ PLOT
   signal, the power and the distortion of each curve at that power. They
   are the ones of the closest measured point, so the power is not exactly
   the one of the mouse. With more points it is closer.
-- cursor: position of the mouse in the three axes: input signal, power and
-  distortion. The input signal is the one of the left axis, so it is the
-  one of the last curve. It is -- where the left axis has no values.
+- cursor: position of the mouse: power and distortion.
 
 MESSAGES
 --------
@@ -170,6 +172,8 @@ MESSAGES
 
 CHECKS ON THE BOTTOM RIGHT
 --------------------------
+- THD log: distortion axis logarithmic (on, the default) or linear from 0
+  (off). THD_LOG at the top of the program sets it at start.
 - debug: prints on the terminal what is sent to and received from the meter.
 - VFD display: turns the display of the meter on or off. It is always
   turned back on when exiting.
@@ -192,7 +196,7 @@ class mclass:
     def __init__(self,  window):
         self.ser = serial.Serial()
         self.window = window
-        self.plots = 0 # number of plots done. can be up to 4
+        self.plots = 0 # number of plots done. can be up to MAX_CURVES
         self.labels = [] # text entered by the user for each curve
         self.types = [] # type of each curve: THD, THD+N, or H2, H3... for a single harmonic
         self.lines = [] # one line for each curve
@@ -213,8 +217,8 @@ class mclass:
         self.siggen_maybe_on = False    # the generator could not be turned off
 
         # setup UI
-        self.colors=['whitesmoke', 'crimson', 'deepskyblue', 'limegreen']
-        self.colors_det=['#606060', 'crimson', 'blue', 'darkgreen']
+        self.colors=['whitesmoke', 'crimson', 'deepskyblue', 'limegreen', 'orange', 'magenta'] # on the black plot
+        self.colors_det=['#606060', 'crimson', 'blue', 'darkgreen', '#c06000', 'darkmagenta'] # in the text of the mouse
         self.str_title = StringVar()
         #self.window['bg'] = 'silver'
 
@@ -263,6 +267,7 @@ class mclass:
         self.add_field(5, 'freq', "input signal freq.", DEFAULT_FREQ, "Hz")
         self.add_field(6, 'harm_qty', "number of harmonics", DEFAULT_QTY_HARM)
         self.add_field(7, 'maxy', "max value in Y axis", DEFAULT_MAXY, "%")
+        self.str_maxy.trace_add('write', lambda *args: self.change_maxy())
         self.add_field(8, 'max_thd', "stop if THD exceeds", DEFAULT_MAX_THD, "%")
         # label to identify the curve. It can be empty. It uses the whole row, because it is longer than the others
         row = Frame(self.panel, background=self.window['bg'])
@@ -300,6 +305,12 @@ class mclass:
         if DEBUG: self.chk_debug.select()
         self.chk_debug.pack(side=RIGHT)
         self.lbl_debug.pack(side=RIGHT)
+        # THD axis logarithmic or linear. It only changes the plot, so it can be changed at any moment
+        self.lbl_log = Label(fm, text="THD log", font=('Courier New', 12), wraplength=150, justify='left', background=self.window['bg'])
+        self.chk_log_var = IntVar(value=THD_LOG)
+        self.chk_log = Checkbutton(fm, variable=self.chk_log_var, onvalue = 1, offvalue = 0, height=1, width = 1, font=('Courier New', 12), command=self.draw_curves, background=self.window['bg'])
+        self.chk_log.pack(side=RIGHT, padx=(0, 15))
+        self.lbl_log.pack(side=RIGHT)
         fm.pack(side=RIGHT)
 
         # buttons
@@ -474,6 +485,18 @@ class mclass:
 
     def number(self, text):
         return float(text.replace(',', '.'))
+
+    def change_maxy(self):
+        """The Y axis follows the field while it is typed. Values that are not valid yet (empty, 0, "0.") are
+        ignored, and RUN checks the field as before"""
+        if not hasattr(self, 'ax'): return # the plot does not exist yet
+        try:
+            maxy = self.number(self.str_maxy.get())
+        except ValueError:
+            return
+        if not 0 < maxy <= 100: return
+        self.set_yaxis(maxy)
+        self.draw_curves()
 
     def change_vin_unit(self, event=None):
         """Convert both entries, so the real amplitudes do not change with the unit"""
@@ -656,7 +679,7 @@ class mclass:
         self.txt_coordinates.delete('1.0', END)
         self.txt_coordinates.config(state='disabled')
         self.measurement = pd.DataFrame(columns = ['id', 'vin', 'vout', 'thd', 'impedance', 'type', 'freq', 'harmonics', 'label'])
-        self.plots = 0 # number of plots done. can be up to 4
+        self.plots = 0 # number of plots done. can be up to MAX_CURVES
         self.set_controls(True) # the input signal can be changed again
         self.remove_aborted()
         for line in self.lines: line.remove()
@@ -697,7 +720,7 @@ class mclass:
             c.config(state = 'readonly' if vin else 'disabled')
 
     def start(self):
-        if (self.plots == 4):
+        if self.plots == MAX_CURVES:
             self.str_details.set("Please clear plot before making a new measurement")
             return
         params = self.read_params()
@@ -747,8 +770,8 @@ class mclass:
     def import_csv(self):
         """Add the curves of a file saved with EXPORT. Files of older versions, without the columns type, freq,
         harmonics and label, are accepted too"""
-        if self.plots == 4:
-            messagebox.showerror("Import error", "There are already 4 curves. Please clear plot before importing.")
+        if self.plots == MAX_CURVES:
+            messagebox.showerror("Import error", "There are already %d curves. Please clear plot before importing." % MAX_CURVES)
             return
         name = filedialog.askopenfilename(parent=self.window, title="Import",
                                           filetypes=[("CSV file", "*.csv"), ("All files", "*")])
@@ -759,7 +782,7 @@ class mclass:
             messagebox.showerror("Import error", "Could not import %s\n\n%s" % (name, e))
             return
         if len(curves) > 1:
-            curves = self.choose_curves(curves, 4 - self.plots)
+            curves = self.choose_curves(curves, MAX_CURVES - self.plots)
             if not curves: return # cancelled
         self.remove_aborted()
         for points in curves:
@@ -1070,24 +1093,14 @@ class mclass:
         self.fig.set_facecolor([c / 65535 for c in self.window.winfo_rgb(self.window['bg'])])
         self.ax = ax = self.fig.add_subplot(111)
         ax.tick_params(labelsize=14)
-        # left axis: input signal, at the height where the curve has it. It is behind the one of THD, so the mouse works with THD
-        self.ax_vin = ax.twinx()
-        self.ax_vin.yaxis.tick_left()
-        self.ax_vin.yaxis.set_label_position('left')
-        self.ax_vin.set_ylabel('Input signal, Vrms', fontsize=20, loc='center', color='darkgreen')
-        self.ax_vin.tick_params(axis='y', labelsize=14, colors='darkgreen')
-        self.ax_vin.set_zorder(1)
-        self.ax_vin.patch.set_visible(True)
-        self.ax_vin.set_facecolor('xkcd:black')
-        ax.set_zorder(2)
-        ax.patch.set_visible(False)
+        ax.set_facecolor('xkcd:black')
         # right axis: THD
         ax.yaxis.tick_right()
         ax.yaxis.set_label_position('right')
         ax.grid(which="both", axis='both', color='slategray', linestyle='--', linewidth=0.7)
-        ax.yaxis.set_minor_locator(AutoMinorLocator())
         ax.tick_params(axis='y', which='minor', length=6, width=1, left=False, right=True)
-        self.set_yaxis(DEFAULT_MAXY)
+        self.maxy = DEFAULT_MAXY
+        self.fit_thd_axis([])
 
         self.canvas = FigureCanvasTkAgg(self.fig, master=self.window)
         self.canvas.mpl_connect('motion_notify_event', self.motion_hover)
@@ -1114,40 +1127,15 @@ class mclass:
 
     def draw_curves(self):
         """Draw all the curves, and fit the axes"""
+        if hasattr(self, 'txt_coordinates'): self.fit_coordinates() # after CLEAR or DELETE, fewer lines
         lines = self.lines + ([self.aborted_line] if self.aborted_line else [])
         for line in lines: line.set_data(self.power(line.points), line.points['thd'])
         power = [w for line in lines for w in line.get_xdata() if 1e-9 < w < 1e9] # without zeros and overflows
         self.ax.set_xscale('log')
         self.set_log_axis(self.ax.xaxis, self.ax.set_xlim, power or [0.1, 10])
         self.ax.set_xlabel('Power, Wrms', fontsize=20, loc='center')
-        self.set_vin_axis(lines[-1].points if lines else None)
-        # with several curves, the left axis is the one of the last curve
-        self.ax_vin.set_ylabel('Input signal, Vrms' + (' (curve %d)' % (len(lines) - 1) if len(lines) > 1 else ''),
-                               fontsize=20, loc='center', color='darkgreen')
+        self.fit_thd_axis(lines)
         self.canvas.draw_idle()
-
-    def set_vin_axis(self, points):
-        """Left axis: each input signal is at the height where the curve has it. So any place of the curve is read in
-        the three axes: power, input signal and THD"""
-        top = self.ax.get_ylim()[1]
-        ticks = [] # (input signal, height)
-        if points is not None and len(points) > 1:
-            # only where THD rises: if it falls first, as THD+N does with low signals because of the noise, two input
-            # signals would have the same height
-            rising = points.iloc[int(np.argmin(points['thd'])):]
-            low, high = rising['vin'].min(), rising['vin'].max()
-            # first the ends, then round values, and then more of them where there is room
-            values = [low, high]
-            for n in (8, 16, 32): values += list(MaxNLocator(n, steps=[1, 2, 5, 10]).tick_values(low, high))
-            for vin in values:
-                if not low <= vin <= high: continue
-                height = float(np.interp(vin, rising['vin'], rising['thd']))
-                if height > top: continue
-                # enough room for the number, and in order
-                if all((height - h) * (1 if vin > v else -1) >= 0.045 * top for v, h in ticks): ticks.append((vin, height))
-        ticks.sort()
-        self.ax_vin.set_yticks([h for v, h in ticks], labels=['%.3g' % v for v, h in ticks])
-        self.ax_vin.set_ylim([0, top])
 
     def closest(self, points, x, y):
         """Measured point of a curve at the power where the mouse is. None if the curve has no points there"""
@@ -1161,19 +1149,40 @@ class mclass:
         # when the output clips, many points have almost the same power: of those, the closest in height
         return points.iloc[int(np.argmin(np.where(dx <= dx.min() + 3, dy, np.inf)))]
 
-    def vin_at(self, thd):
-        """Input signal that the left axis has at a height, as text"""
-        points = self.lines[-1].points
-        rising = points.iloc[int(np.argmin(points['thd'])):]
-        rising = rising[rising['thd'] > rising['thd'].cummax().shift(fill_value=-1)] # always higher than the previous ones
-        if not rising['thd'].iloc[0] <= thd <= rising['thd'].iloc[-1]: return '--'
-        return format(float(np.interp(thd, rising['thd'], rising['vin'])), '.2f')
 
     def set_yaxis(self, maxy):
-        # about 10 numbers. A single harmonic can need a much smaller scale than THD
-        step = next((s for s in (0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5) if maxy <= 10 * s), 10)
-        self.ax.yaxis.set_ticks(np.arange(0, maxy + step / 100, step))
-        self.ax.set_ylim([0, maxy])
+        """Top of the THD axis, from the field "max value in Y axis". The bottom depends on the curves"""
+        self.maxy = maxy
+        self.fit_thd_axis(self.lines + ([self.aborted_line] if self.aborted_line else []))
+
+    def fit_thd_axis(self, lines):
+        """THD axis, up to the max value of the field. Linear: from 0, with about 10 numbers. Logarithmic: from the
+        whole decade under the lowest THD of the curves (0.01 % with no curves), with numbers at 1, 2 and 5 of each
+        decade, and the max value"""
+        top = self.maxy
+        if not self.chk_log_var.get():
+            self.ax.set_yscale('linear')
+            # a single harmonic can need a much smaller scale than THD
+            step = next((s for s in (0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5) if top <= 10 * s), 10)
+            self.ax.yaxis.set_ticks(np.arange(0, top + step / 100, step))
+            self.ax.yaxis.set_major_formatter(ScalarFormatter())
+            self.ax.yaxis.set_minor_locator(AutoMinorLocator())
+            self.ax.set_ylim([0, top])
+            return
+        self.ax.set_yscale('log', nonpositive='mask') # a 0 is not drawn
+        values = [t for line in lines for t in line.points['thd'] if 0 < t < min(top, OVERFLOW / 10)]
+        low = 10 ** np.floor(np.log10(min(values))) if values else 0.01
+        low = max(low, 1e-4)
+        if top / low < 10: low = 10 ** (np.floor(np.log10(top)) - 1) # at least a whole decade
+        steps = [float('%de%d' % (n, e)) for e in range(-4, 3) for n in (1, 2, 5)]
+        ticks = [t for t in steps if low * 0.9999 <= t < top * 0.9999]
+        if len(ticks) > 12: ticks = [t for t in ticks if ('%e' % t)[0] == '1'] # many decades: only 0.01, 0.1, 1...
+        if ticks and np.log(top / ticks[-1]) < 0.12 * np.log(top / low): ticks.pop() # too close to the max value
+        ticks.append(top)
+        self.ax.yaxis.set_ticks(ticks, labels=['%g' % t for t in ticks])
+        self.ax.yaxis.set_minor_locator(LogLocator(subs=range(2, 10), numticks=50))
+        self.ax.yaxis.set_minor_formatter(NullFormatter())
+        self.ax.set_ylim([low, top])
 
     def show_legend(self):
         if self.lines:
@@ -1188,12 +1197,13 @@ class mclass:
         if self.running: return
         if event.inaxes is not None:
             df = self.measurement
-            y = format(event.ydata, '.2f' if self.ax.get_ylim()[1] > 1 else '.4f')
+            y = format(event.ydata, '.3g') # 3 significant digits at any height, also with the logarithmic axis
             # of each curve, the point at the power where the mouse is
             rows = [(int(i), self.closest(d, event.xdata, event.ydata)) for i, d in df.groupby('id')]
 
             self.txt_coordinates.config(state='normal')
             self.txt_coordinates.delete('1.0', END)
+            self.fit_coordinates()
 
             # on a small screen, with labels the lines only fit with a smaller font
             if self.window.winfo_screenwidth() < 1600: self.txt_coordinates.config(font=('Courier New', 11 if any(self.labels) else 14))
@@ -1214,9 +1224,15 @@ class mclass:
                 if self.labels[i]: self.txt_coordinates.insert(END, "   " + self.labels[i], color)
                 self.txt_coordinates.insert(END, "\n")
 
-            # input signal (left axis), power and THD where the mouse is
-            self.txt_coordinates.insert(END, "cursor: (%s, %s, %s)" % (self.vin_at(event.ydata), format(event.xdata, '.3f'), y))
+            # power and THD where the mouse is
+            self.txt_coordinates.insert(END, "cursor: (%s, %s)" % (format(event.xdata, '.3f'), y))
             self.txt_coordinates.config(state='disabled')
+
+    def fit_coordinates(self):
+        """Lines of the text of the mouse: one per curve and the cursor. At least 5, as with up to 4 curves, so the
+        plot only gets lower with the 5th and 6th curves"""
+        lines = max(5, len(self.lines) + 1)
+        if int(self.txt_coordinates['height']) != lines: self.txt_coordinates.config(height=lines)
 
     def display_cmd(self):
         return 'DISP:ENAB ON' if self.chk_display_var.get() else 'DISP:ENAB OFF'
@@ -1339,11 +1355,25 @@ window.mainloop()
 #   older versions, with only id, vin, vout, thd and impedance, are taken as THD. If the file is not valid, a message
 #   says the line and the column.
 # - The default min input signal is 0.01 Vrms (it was 0.1 Vrms).
+#
+# CHANGES - 2026-12-23
+# - The Y axis changes as soon as "max value in Y axis" is typed, also with curves already drawn. Before, it only
+#   changed with the next RUN or IMPORT. Values that are not valid yet are ignored.
+# - The left axis is again a real axis of input signal: logarithmic, in whole decades, with a dashed line for each curve
+#   (input signal against power, in its color), which is straight until the output clips. Before, each input value was
+#   at the height where the last curve had it, and the other curves could not be read on it.
+# - The THD axis (right) is logarithmic, as the one of input signal: from the whole decade under the lowest THD of the
+#   curves up to "max value in Y axis". Before it was linear from 0. The cursor shows the THD with 3 significant digits.
+# - The left axis of input signal and its dashed lines were removed: the input signal is read in the text under the
+#   plot. The cursor shows power and THD.
+# - New check "THD log", left of debug: THD axis logarithmic (default, THD_LOG = 1) or linear from 0, as before.
 # - If the file has more than one curve, IMPORT shows them in a window, to choose which ones are imported, with a check
 #   for each one and one for all of them. It does not allow choosing more than the ones that fit. The file can have
 #   more than 4 curves: the list scrolls if it does not fit in the screen.
 # - New button DELETE: deletes the curves chosen in the same kind of window, or all of them. The others are numbered
 #   again from 0.
+# - Up to 6 curves (MAX_CURVES), before 4. The 5th and 6th are orange and magenta. With 5 or 6 curves the text of the
+#   mouse has one more line for each one.
 #
 # PENDING
 # - Check with the real meter that the sweep works with the new order of commands.
