@@ -91,7 +91,7 @@ line, gain and distortion that loadline_plotter calculates are those of the valv
 
 ## Screenshots
 ![demo image](screenshots/thdp.png)
-![demo image](screenshots/thdf.jpg)
+![demo image](screenshots/thdf.png)
 ![demo image](screenshots/freq_resp.jpg)
 ![demo image](screenshots/logger2.png)
 ![demo image](screenshots/a3.jpg)
