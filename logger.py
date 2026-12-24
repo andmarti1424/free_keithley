@@ -105,7 +105,9 @@ VALUES ON SCREEN
 MOUSE
 -----
 - Move over the plot: shows the time and the voltage of the closest
-  reading, with a red dotted line. The time counts from START or CLEAR.
+  reading, with a red dotted line. The time counts from START or CLEAR,
+  in minutes and seconds as the time axis, with hundredths: 1:23.45
+  (h:mm:ss.xx from 1 hour).
 - Out of the plot, the mark stays on the last reading, also in SAVE PNG.
 - Right click: removes the mark.
 
@@ -195,6 +197,12 @@ def hms(ms):
     s = max(0, int(ms // 1000))
     return "%d:%02d:%02d" % (s // 3600, s // 60 % 60, s % 60) if s >= 3600 else "%d:%02d" % (s // 60, s % 60)
 
+
+def mouse_time(ms):
+    """Time of the reading marked by the mouse, as the time axis (m:ss, h:mm:ss from 1 hour), with hundredths of
+    a second: 1:23.45"""
+    ms = round(max(0, ms) / 10) * 10 # rounded first, so 59.999 s is 1:00.00 and not 0:59.100
+    return hms(ms) + ".%02d" % (ms // 10 % 100)
 
 class TimeLocator(Locator):
     """Ticks of the time axis (in ms) at round seconds and minutes: 0:15, 0:30, 1:00, 2:00..."""
@@ -788,7 +796,7 @@ class mclass:
         bottom, top = self.ax.get_ylim()
         self.vline.set_xdata([x, x])
         self.vline.set_visible(True)
-        self.annotate.set_text("%.2f s, %.3f V" % (x / 1000, y))
+        self.annotate.set_text("%s, %.3f V" % (mouse_time(x), y))
         # matplotlib hides the text if its point (xy) is out of the plot, so it has to be the reading
         self.annotate.xy = (x, y)
         # 5% of the height over the reading, and to the left of the line near the right edge
@@ -1024,3 +1032,7 @@ if __name__ == '__main__':
 #   not valid, a message says the line.
 # - The time axis is in minutes and seconds (m:ss, h:mm:ss from 1 hour), at round steps, with tenths of a second when
 #   the steps are shorter than 1 s. Before it was in ms, and long logs showed numbers such as 3.72 1e6.
+#
+# CHANGES - 2026-12-24
+# - The text of the mouse shows the time as the time axis, in minutes and seconds with hundredths (1:23.45, and
+#   h:mm:ss.xx from 1 hour). Before it was in seconds (83.45 s).

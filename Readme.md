@@ -74,8 +74,9 @@ line, gain and distortion that loadline_plotter calculates are those of the valv
    and in the regulator.
  - The valves are configured at the top of the program, one tuple each: type, Pmax, maximum plate
    voltage, mu, gm, grid step, most negative grid voltage, reference point and capacitances.
- - While measuring, every reading is saved in a temporary file, in case the program is
-   interrupted. It is deleted when the result is exported.
+ - While measuring, every reading is saved in a temporary file (`NAME_date_raw.csv`), in case
+   the program is interrupted. It is deleted when the result is exported. If the meter stops
+   answering, a reading overflows or the serial port fails, what was measured is exported.
  - Plate voltages: the 8 fixed positions, and 20 and 35 V with the variable position, to measure
    the knee of the curves close to Vg = 0 (`VA_POINTS` and `VA_VARIABLE`). In the variable
    position the exact Va must be typed at the first point.
@@ -83,7 +84,12 @@ line, gain and distortion that loadline_plotter calculates are those of the valv
    multimeter; `s` skips the point; `n` skips the rest of the points at that Va; `q` stops and
    exports what was measured.
  - `python curve_tracer.py --extrapolar NAME_date_valves_data.csv` adds the extrapolation later,
-   from the measured values in that file.
+   from the measured values in that file. The result goes to a new file,
+   `NAME_date_extrapolado_valves_data.csv`, with the date of the measurement; the original is not
+   changed.
+ - `python curve_tracer.py --exportar NAME_date_raw.csv` exports a measurement that was cut off
+   (the computer hung, a power cut) from its temporary file. If a point was repeated, the last
+   reading is used.
  - `SIM = 1` (default) simulates the valve and the meter, to try the program without equipment.
    Set it to 0 to use the Keithley.
  - loadline_plotter must sort the points of each curve by voltage (version of 2026-12-21 or later),
