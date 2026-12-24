@@ -151,7 +151,8 @@ SETTINGS
 --------
 At the top of the program: serial port (PORT_LINUX and PORT_WINDOWS),
 SETTLE_TIME, the wait after each change of frequency, and SIM = 1 to try
-the program without the meter, with a simulated amplifier.
+the program without the meter, with a simulated amplifier. Then the title shows
+SIMULATION in red.
 """
 
 
@@ -197,6 +198,8 @@ class mclass:
         self.str_title = StringVar()
         self.lbl_title = Label(window, textvariable=self.str_title, fg='#1C5AAC', font=('Courier New', 24, 'bold'), background=bg)
         self.lbl_title.pack(ipady=10, expand=False, side=TOP)
+        if SIM: # so simulated data is not taken as real
+            Label(window, text="SIMULATION", fg='red', font=('Courier New', 24, 'bold'), background=bg).place(in_=self.lbl_title, relx=1, x=20, rely=0.5, anchor='w')
 
         # footer: buttons on the left, checks on the right. It is packed before the plot, so it is always visible
         footer = Frame(window, background=bg)
@@ -1176,3 +1179,6 @@ window.mainloop()
 # - The amplitude can be typed in Vrms or Vpp. The meter, the CSV and the legend use Vrms.
 # - New fields "min frequency" and "max frequency" (10 Hz to 20 kHz), before fixed at 20 Hz - 20 kHz. The frequency
 #   axis covers all the curves.
+
+# CHANGES - 2026-12-24 (simulation)
+# - With SIM = 1, "SIMULATION" in red to the right of the title, so simulated data is not taken as real.

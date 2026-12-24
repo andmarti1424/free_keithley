@@ -36,6 +36,7 @@ TIMEOUT = 15
 TIMEOUT_BINS = 30 # the meter can take some seconds before it starts sending the FFT
 
 DEFAULT_QTY_HARM = 8 # default number of harmonics to plot in graph
+MAX_HARM_FREQ = 50000 # in Hz. The meter measures the harmonics up to 50 kHz
 DEFAULT_SIGGEN_FREQ = 1000 # in Hz
 DEFAULT_SIGGEN_AMP = 0.1 # in Vrms
 MAX_SIGGEN_AMP = 2 # in Vrms. Safety limit
@@ -67,7 +68,7 @@ import pandas as pd
 import time
 import math
 import threading
-from tkinter import messagebox
+from tkinter import messagebox, filedialog
 import errno
 from datetime import datetime
 import queue
@@ -84,14 +85,18 @@ def px(n):
     return round(n * SCALE)
 
 def setup_window(window):
-    """On Windows: open maximized, and reduce the layout (1040 pixels high) if it does not fit"""
+    """Open maximized, and reduce the layout (1040 pixels high) if it does not fit the screen, as on a
+    1366x768 notebook"""
     global SCALE
-    if not WINDOWS: return
     # 90 pixels for the title bar and the task bar
     SCALE = min(1, (window.winfo_screenheight() - 90) / 1040, window.winfo_screenwidth() / 1900)
     window.tk.call('tk', 'scaling', float(window.tk.call('tk', 'scaling')) * SCALE) # size of the fonts
     window.geometry('%dx%d' % (window.winfo_screenwidth(), window.winfo_screenheight() - 90))
-    window.state('zoomed')
+    try:
+        if WINDOWS: window.state('zoomed')
+        else: window.attributes('-zoomed', True)
+    except TclError:
+        pass # this desktop can not maximize it
 
 def bin_width(freq, internal=True):
     """Every bin is 20 Hz wide, except with 50 Hz from the internal generator: 50 is not a multiple of 20,
@@ -168,7 +173,10 @@ PARAMETERS
   higher, the cleaner.
 - Harm. Qty: last harmonic included in THD, from 2 to 64. With 8, the
   harmonics 2 to 8 are added. It is disabled in THDN and SINAD, which by
-  definition include everything that is not the fundamental.
+  definition include everything that is not the fundamental. The meter
+  measures the harmonics up to 50 kHz: at a high frequency only the ones up
+  to there are used (5 at 10 kHz), with a message under the plot. With an
+  external generator, from the second reading on.
 - Use internal SIG-GEN (CH1): on, the tone comes from the meter. It is
   always a sine wave. Off, use your own generator, with a frequency that
   is a multiple of 20 Hz (50 Hz is only exact with the internal one).
@@ -300,8 +308,8 @@ BUTTONS
 - START / STOP: STOP interrupts the measurement and turns the generator
   off. If the meter does not confirm it, there is a warning. Incomplete data
   is discarded and the last complete plot remains.
-- EXPORT: saves the last FFT (frequency and dB) to fft.csv, replacing the
-  previous file.
+- EXPORT: saves the last FFT (frequency and dB) to a CSV file. It asks for
+  the name (fft.csv by default), and before replacing an existing file.
 - QUIT: stops, turns the generator off and exits.
 """
 
@@ -354,6 +362,8 @@ class mclass:
 
         self.lbl_title = Label(window, text='Keithley 2015 - FFT measurement', fg='#1C5AAC', font=('Courier New', 24, 'bold'), background=self.window['bg'])
         self.lbl_title.pack(ipady=15, expand=False, side=TOP)
+        if SIM: # so simulated data is not taken as real
+            Label(window, text="SIMULATION", fg='red', font=('Courier New', 24, 'bold'), background=self.window['bg']).place(in_=self.lbl_title, relx=1, x=20, rely=0.5, anchor='w')
 
         self.lbl_harm_qty = Label(window, text = "Measure:", font=('Courier New', 18), background=self.window['bg'])
         self.lbl_harm_qty.place(x = px(40), y = px(100))
@@ -686,7 +696,7 @@ class mclass:
             self.str_power_calculated.set('OVERFLOW')
             return
         power = self.fundamental_vrms ** 2 / int(self.str_impedance.get())
-        self.str_power_calculated.set(format(self.fundamental_vrms, '.3f') + "Vrms - " + format(power, '.2f') + "Wrms")
+        self.str_power_calculated.set(format(self.fundamental_vrms, '.3f') + "Vrms - " + format(power, '.2f') + " W")
 
     # the meter only works in Vrms
     def siggen_vrms(self):
@@ -694,7 +704,7 @@ class mclass:
         value = float(self.str_SIGGEN_amp.get().replace(',', '.'))
         if self.siggen_unit == 'Vpp': value /= VPP_PER_VRMS
         value = round(value, 3) # resolution of the generator: 1 mV
-        if not 0 <= value <= MAX_SIGGEN_AMP: raise ValueError("out of limits")
+        if not 0 < value <= MAX_SIGGEN_AMP: raise ValueError("out of limits") # 0 V is no signal to measure
         return value
 
     def change_SIGGEN_unit(self, event=None):
@@ -727,7 +737,7 @@ class mclass:
             try:
                 amp = self.siggen_vrms()
             except ValueError:
-                messagebox.showerror("SIG-GEN amplitude", "The amplitude must be a number between 0 and %g Vrms (%.3f Vpp)."
+                messagebox.showerror("SIG-GEN amplitude", "The amplitude must be a number greater than 0, up to %g Vrms (%.3f Vpp)."
                                      % (MAX_SIGGEN_AMP, MAX_SIGGEN_AMP * VPP_PER_VRMS))
                 self.etr_SIGGEN_amp.focus_set()
                 return None
@@ -744,8 +754,13 @@ class mclass:
             except ValueError:
                 messagebox.showerror("Dummy load impedance", "The impedance must be one of these, in ohms: %s" % ', '.join(map(str, IMPEDANCES)))
                 return None
+        note = ""
+        if harm is not None and siggen and harm * freq > MAX_HARM_FREQ:
+            # the meter measures the harmonics up to MAX_HARM_FREQ: only the ones up to there
+            harm = max(2, MAX_HARM_FREQ // freq)
+            note = "At %d Hz THD with %d harmonics (up to 50 kHz). " % (freq, harm)
         return {'harm': harm, 'siggen': siggen, 'amp': amp, 'freq': freq, 'size': self.str_fftsize.get(),
-                'type': self.rad_values[int(self.rad_var.get())]}
+                'type': self.rad_values[int(self.rad_var.get())], 'note': note}
 
     #enable en setup internal SIG GEN
     def enable_siggen(self, p):
@@ -886,6 +901,10 @@ class mclass:
             perc = self.to_text(dist)
             dB = self.perc_to_dB(dist)
         if DEBUG: print("freq: %s Hz, amplitude: %s Vrms, %s: %s %%, %s dB" % (hz, vrms, p['type'], perc, dB))
+        if p['harm'] is not None and 0 < hz < OVERFLOW and p['harm'] * hz > MAX_HARM_FREQ * 1.01:
+            # external generator: the frequency is known now. From the next reading, only the harmonics up to 50 kHz
+            p['harm'] = max(2, int(MAX_HARM_FREQ * 1.01 // hz))
+            self.results.put(('note', "At %.0f Hz THD with %d harmonics (up to 50 kHz), from the next reading" % (hz, p['harm'])))
         self.print_time("%s measured" % p['type'])
         self.results.put(('thd', {'hz': self.to_text(hz), 'vrms': vrms, 'dB': dB, 'perc': perc}))
 
@@ -1056,7 +1075,7 @@ class mclass:
         self.etr_SIGGEN_amp.config(state = 'disabled')
         self.cmb_SIGGEN_unit.config(state = 'disabled')
         self.show_bins()
-        self.str_harm_details.set("measuring... each FFT takes several seconds")
+        self.str_harm_details.set(params['note'] + "measuring... each FFT takes several seconds")
 
         self.worker_error = None
         self.siggen_maybe_on = False
@@ -1104,7 +1123,9 @@ class mclass:
         else: self.window.after(POLL_TIME, self.poll)
 
     def show_result(self, kind, data):
-        if kind == 'thd':
+        if kind == 'note':
+            self.str_harm_details.set(data)
+        elif kind == 'thd':
             self.str_hz.set(data['hz'])
             self.fundamental_vrms = data['vrms']
             self.str_vac.set(self.to_text(data['vrms']))
@@ -1257,14 +1278,18 @@ class mclass:
     def export(self):
         if not len(self.x1):
             messagebox.showerror("Export error", "No data to export")
+            return
+        # it asks before overwriting an existing file
+        name = filedialog.asksaveasfilename(parent=self.window, title="Export", initialfile='fft.csv',
+                                            defaultextension='.csv', filetypes=[("CSV file", "*.csv")])
+        if not name: return # cancelled
+        dict = {'bin': self.x1,'dB': self.y1}
+        try:
+            pd.DataFrame(dict).to_csv(name, index=False)
+        except OSError as e:
+            messagebox.showerror("Export error", "Could not write the file. Is it open in another program?\n\n%s" % e)
         else:
-            dict = {'bin': self.x1,'dB': self.y1}
-            try:
-                pd.DataFrame(dict).to_csv('fft.csv', index=False)
-            except OSError as e:
-                messagebox.showerror("Export error", "Could not write fft.csv. Is it open in another program?\n\n%s" % e)
-            else:
-                messagebox.showinfo("Export", "Export completed - %s" % 'fft.csv')
+            messagebox.showinfo("Export", "Export completed - %s" % name)
 
     def find_nearest(self, array, value):
         array = np.asarray(array)
@@ -1359,17 +1384,6 @@ class mclass:
         self.str_stopfreq.set(new_right)
         self.replot()
 
-    def hann(self, total_data):
-        hann_array = np.zeros(total_data)
-        for i in range(total_data):
-            hann_array[i] = 0.5 - 0.5 * np.cos((2 * np.pi * i) / (total_data - 1))
-        return hann_array
-
-    def hamm(self, total_data):
-        hann_array = np.zeros(total_data)
-        for i in range(total_data):
-            hann_array[i] = 0.5386 - 0.46164 * np.cos((2 * np.pi * i) / (total_data - 1))
-        return hann_array
 
 
 
@@ -1522,3 +1536,19 @@ window.mainloop()
 # - Check 50 Hz on the real meter: the highest peak has to be at 50 Hz, without the warning.
 # - Confirm with the real meter that STOP and QUIT turn the generator off during a measurement.
 # - Find out why the meter stops answering after asking for the settings of the generator.
+
+# CHANGES - 2026-12-24 (simulation)
+# - With SIM = 1, "SIMULATION" in red to the right of the title, so simulated data is not taken as real.
+#
+# CHANGES - 2026-12-24 (screen, EXPORT and harmonics)
+# - On Linux too the window opens maximized, and the layout is reduced if it does not fit the screen. Before, on
+#   Linux it opened very small, and on 1366x768 the buttons were out of the screen even maximized.
+# - EXPORT asks for the name of the file (fft.csv by default), and before replacing an existing one. Before, it always
+#   replaced fft.csv in the current folder.
+# - THD only with the harmonics up to 50 kHz, the limit of the meter: at a high frequency Harm. Qty is reduced, with a
+#   message (5 at 10 kHz). With an external generator, from the second reading on.
+#
+# CHANGES - 2026-12-24 (power and amplitude)
+# - The power is in W. Before it said "Wrms", a unit that does not exist.
+# - The amplitude of the generator must be greater than 0: 0 Vrms is no signal to measure. Before, 0 was accepted.
+# - hann() and hamm() removed: they were not used. The help explains why no window can be applied.

@@ -90,7 +90,9 @@ FIELDS
 - input signal freq.: from 10 to 20000 Hz.
 - number of harmonics: highest harmonic included in THD, from 2 to 64. With
   3, the harmonics 2 and 3 are added. It is disabled in THD+N, where it has
-  no effect.
+  no effect. The meter measures the harmonics up to 50 kHz: at a high
+  frequency they are reduced to the ones up to there (6 at 8 kHz), and the
+  message under the fields says so. The CSV has the number really used.
 - harmonic: with Single harmonic, the same field is the harmonic to measure.
   With 3, only the 3rd one. The meter measures up to 50 kHz. To compare the
   2nd with the 3rd, make one curve of each. They are called H2 and H3.
@@ -182,7 +184,8 @@ SETTINGS
 --------
 At the top of the program: serial port (PORT_LINUX and PORT_WINDOWS),
 SETTLE_TIME, the wait before each measurement, and SIM = 1 to try the
-program without the meter, with a simulated amplifier of about 10 W.
+program without the meter, with a simulated amplifier of about 10 W. Then the title shows
+SIMULATION in red.
 """
 
 class KeithleyTimeout(Exception):
@@ -211,6 +214,7 @@ class mclass:
         self.abortable = False          # True while ABORT can interrupt the communication
         self.completed = False          # the sweep reached its last point, or the limit of THD
         self.limit_text = None          # why the sweep stopped, if it was because of the limit of THD
+        self.harm_note = ""             # if the harmonics were reduced to the ones up to 50 kHz
         self.results = queue.Queue()    # thread -> window: measurements
         self.cmd_queue = queue.Queue()  # window -> thread: commands to send between measurements
         self.worker_error = None        # (title, message) if the thread ended because of an error
@@ -225,6 +229,8 @@ class mclass:
         # title
         self.lbl_title = Label(window, textvariable=self.str_title, fg='#1C5AAC', font=('Courier New', 24, 'bold'), background=self.window['bg'])
         self.lbl_title.pack(ipady=10, expand=False, side=TOP)
+        if SIM: # so simulated data is not taken as real
+            Label(window, text="SIMULATION", fg='red', font=('Courier New', 24, 'bold'), background=self.window['bg']).place(in_=self.lbl_title, relx=1, x=20, rely=0.5, anchor='w')
 
         # footer: buttons on the left, checks on the right. It is packed before the plot, so it is always visible
         footer = Frame(window, background=self.window['bg'])
@@ -556,6 +562,14 @@ class mclass:
             return None
         # highest harmonic for the THD of the meter. With a single harmonic, that THD is only for the safety limit
         p['top_harm'] = p['harm'] if mode == MODE_THD else max(self.thd_harmonics(), p.get('harm', 2))
+        # the meter measures the harmonics up to MAX_HARM_FREQ: at high frequencies, fewer
+        allowed = max(2, int(MAX_HARM_FREQ // p['freq']))
+        p['harm_note'] = ""
+        if p['top_harm'] > allowed:
+            if mode == MODE_THD:
+                p['harm_note'] = " (%d harmonics: up to 50 kHz)" % allowed
+                p['harm'] = allowed
+            p['top_harm'] = max(allowed, p['harm'] if mode == MODE_SINGLE else 2)
         p['name'] = 'H%d' % p['harm'] if mode == MODE_SINGLE else self.rad_values[mode] # in the legend, the mouse...
         p['label'] = ' '.join(self.etr_label.get().split())
         # always the requested quantity of points, and the last one is exactly the max input signal
@@ -751,6 +765,7 @@ class mclass:
         self.set_controls(False)
         self.completed = False
         self.limit_text = None
+        self.harm_note = params['harm_note']
         self.worker_error = None
         self.siggen_maybe_on = False
         self.results = queue.Queue()
@@ -955,7 +970,7 @@ class mclass:
 
     def show_result(self, vin, vout=None, thd=None):
         if vout is None: # the point is going to be measured
-            if not self.stop_event.is_set(): self.str_details.set("Measuring %s at " % self.types[-1] + format(vin, ".4f") + " Vrms input")
+            if not self.stop_event.is_set(): self.str_details.set("Measuring %s at " % self.types[-1] + format(vin, ".4f") + " Vrms input" + self.harm_note)
             return
         # save measured data
         cond = (self.measurement['id'] == self.plots) & (self.measurement['vin'] == vin)
@@ -974,7 +989,7 @@ class mclass:
         if self.completed:
             # if it stopped because of the limit of THD, remove the points that were not measured
             self.measurement = self.measurement.dropna(subset=['thd']).reset_index(drop=True)
-            self.str_details.set(self.limit_text or "DONE")
+            self.str_details.set((self.limit_text or "DONE") + self.harm_note)
         else:
             # remove points from aborted measurements
             self.measurement = self.measurement.loc[self.measurement['id'] != self.plots].reset_index(drop=True)
@@ -1133,7 +1148,7 @@ class mclass:
         power = [w for line in lines for w in line.get_xdata() if 1e-9 < w < 1e9] # without zeros and overflows
         self.ax.set_xscale('log')
         self.set_log_axis(self.ax.xaxis, self.ax.set_xlim, power or [0.1, 10])
-        self.ax.set_xlabel('Power, Wrms', fontsize=20, loc='center')
+        self.ax.set_xlabel('Power, W', fontsize=20, loc='center')
         self.fit_thd_axis(lines)
         self.canvas.draw_idle()
 
@@ -1217,7 +1232,7 @@ class mclass:
                 self.txt_coordinates.insert(END, "%s" % format(r['vin'], '.2f').rjust(6, " "), 'darkgreen')
                 self.txt_coordinates.insert(END, " Vrms   power:")
                 self.txt_coordinates.insert(END, "%s" % ('overflow' if r['vout'] >= OVERFLOW else format(p, '.3f')).rjust(7, " "), color)
-                self.txt_coordinates.insert(END, " Wrms   " + (self.types[i] + ":").ljust(6))
+                self.txt_coordinates.insert(END, " W      " + (self.types[i] + ":").ljust(6))
                 # a single harmonic can be much lower than THD
                 self.txt_coordinates.insert(END, "%s" % self.text(r['thd'], '.3f' if self.types[i][0] == 'H' else '.2f').rjust(6, " "), color)
                 self.txt_coordinates.insert(END, " %")
@@ -1378,3 +1393,15 @@ window.mainloop()
 # PENDING
 # - Check with the real meter that the sweep works with the new order of commands.
 # - Check Single harmonic with the real meter: with the same signal, it has to be equal to the one of thd.py.
+
+# CHANGES - 2026-12-24 (simulation)
+# - With SIM = 1, "SIMULATION" in red to the right of the title, so simulated data is not taken as real.
+#
+# CHANGES - 2026-12-24 (harmonics up to 50 kHz)
+# - THD: the meter measures the harmonics up to 50 kHz. If the number of harmonics goes above that at the frequency
+#   of the input signal, it is reduced to the ones up to 50 kHz (6 at 8 kHz), with a message, and the CSV has the
+#   number used. Before, THD included harmonics that the meter can not measure.
+# - The same limit for the THD of the safety limit, with THD+N and Single harmonic.
+#
+# CHANGES - 2026-12-24 (units)
+# - The power is in W, in the X axis and in the text of the mouse. Before it said "Wrms", a unit that does not exist.

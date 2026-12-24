@@ -5,6 +5,7 @@ Free measurement / plotting software for Keithley 2015 THD multimeter
 
 ## Utilities
  - THD measurement: THD/THDN and distortion of each harmonic
+ - FFT of the output of an amplifier: harmonics, hum and noise
  - THD vs Power
  - Vdc logger
  - THD vs Freq.
@@ -13,11 +14,17 @@ Free measurement / plotting software for Keithley 2015 THD multimeter
 
 ## Requirements
  - `python 3.10+`
- - `matplotlib`
- - `python-pyserial`
  - `tkinter (tk)`
- - `python-heapdict`
- - `numpy` and `scipy`: only for the extrapolation in curve_tracer.py
+ - `python-pyserial`: every program, except curve_tracer.py with `SIM = 1`
+ - `numpy` and `matplotlib`: every program with a window
+ - `pandas`: thd.py, fft.py, thd_vs_power.py, thd_vs_freq.py and freq_resp.py
+ - `scipy`: fft.py, and the extrapolation of curve_tracer.py (which also needs numpy)
+
+On Arch Linux: `sudo pacman -S python tk python-pyserial python-numpy python-matplotlib python-pandas python-scipy`
+
+On Windows: `pip install pyserial numpy matplotlib pandas scipy` (tkinter comes with Python).
+
+fft.py with `SIM = 1` needs `fft_testdata.csv` in the folder from which it is run.
 
 ## Usage
 ```python thd_vs_power.py```

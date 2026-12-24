@@ -150,7 +150,8 @@ SETTINGS
 --------
 At the top of the program: serial port (PORT_LINUX and PORT_WINDOWS),
 SETTLE_TIME, the wait after each change of frequency, and SIM = 1 to try
-the program without the meter, with a simulated amplifier.
+the program without the meter, with a simulated amplifier. Then the title shows
+SIMULATION in red.
 """
 
 
@@ -196,6 +197,8 @@ class mclass:
         self.str_title = StringVar(value="Keithley 2015 - Freq. response")
         self.lbl_title = Label(window, textvariable=self.str_title, fg='#1C5AAC', font=('Courier New', 24, 'bold'), background=bg)
         self.lbl_title.pack(ipady=10, expand=False, side=TOP)
+        if SIM: # so simulated data is not taken as real
+            Label(window, text="SIMULATION", fg='red', font=('Courier New', 24, 'bold'), background=bg).place(in_=self.lbl_title, relx=1, x=20, rely=0.5, anchor='w')
 
         # footer: buttons on the left, checks on the right. It is packed before the plot, so it is always visible
         footer = Frame(window, background=bg)
@@ -1163,3 +1166,6 @@ window.mainloop()
 #   they are widened to multiples of 3 dB.
 # - Label for each curve, in the legend, the text of the mouse and the CSV. The legend shows amplitude and reference.
 # - Up to 6 curves. Buttons IMPORT and DELETE, with a window to choose the curves, and help window ("?").
+
+# CHANGES - 2026-12-24 (simulation)
+# - With SIM = 1, "SIMULATION" in red to the right of the title, so simulated data is not taken as real.

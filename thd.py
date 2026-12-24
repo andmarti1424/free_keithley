@@ -17,6 +17,8 @@ DEFAULT_SIGGEN_FREQ = 1000 # in Hz
 DEFAULT_SIGGEN_AMP = 0.3 # in Vrms. Low and safe: raise it up to just under clipping (see thd_vs_power.py)
 DEFAULT_DUMMY_RESISTANCE = 8 # in ohms
 BOTTOM_DB = -100 # bottom of the plot, in dB. It goes lower if a harmonic does not fit
+Y_PERCENT = 0 # default of the check "Y in %": 1, the Y axis in %, 0 in dB
+Y_LOG = 1 # default of the check "log", only with Y in %: 1, logarithmic, 0 linear
 MIN_HARM, MAX_HARM = 2, 64 # harmonics the meter can measure
 MAX_HARM_FREQ = 50000 # in Hz. The meter measures the harmonics up to 50 kHz
 MIN_FREQ, MAX_FREQ = 10, 20000 # in Hz, range of the generator of the meter
@@ -44,6 +46,7 @@ from tkinter import *
 from tkinter import messagebox, filedialog
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.ticker import NullFormatter
 
 PORT = PORT_WINDOWS if sys.platform == 'win32' else PORT_LINUX
 TYPES = ["THD", "THDN", "SINAD"] # the names that the meter uses
@@ -96,6 +99,14 @@ PLOT
 - The harmonics above 50 kHz, or that the meter could not measure, have no
   bar.
 - The bottom is -100 dB. It goes lower if a harmonic does not fit.
+- "Y in %", at the bottom right: the Y axis in % of the fundamental
+  instead of dB.
+- "log", next to it, only with "Y in %": logarithmic (100, 10, 1, 0.1 %...),
+  where the small harmonics are seen as in dB. Unchecked, linear, from 0
+  to a little more than the highest harmonic: the differences between the
+  big ones are clearer, the small ones are not seen (-100 dB is 0.001 %),
+  and the fundamental, at 100 %, goes out of the top.
+  Both can be changed at any moment, also while measuring.
 
 BUTTONS
 -------
@@ -121,12 +132,14 @@ CHECKS ON THE BOTTOM RIGHT
 - debug: prints on the terminal what is sent to and received from the meter.
 - VFD display: turns the display of the meter on or off. It is always
   turned back on when exiting.
+- Y in % and log: see PLOT.
 
 SETTINGS
 --------
 At the top of the program: serial port (PORT_LINUX and PORT_WINDOWS),
 default values, BOTTOM_DB, and SIM = 1 to try the program without the
-meter, with a simulated amplifier.
+meter, with a simulated amplifier. Then the title shows
+SIMULATION in red.
 """
 
 
@@ -167,6 +180,8 @@ class mclass:
 
         self.lbl_title = Label(window, text='Keithley 2015 - THD measurement', fg='#1C5AAC', font=('Courier New', 24, 'bold'), background=bg)
         self.lbl_title.pack(ipady=6 if small else 15, expand=False, side=TOP)
+        if SIM: # so simulated data is not taken as real
+            Label(window, text="SIMULATION", fg='red', font=('Courier New', 24, 'bold'), background=bg).place(in_=self.lbl_title, relx=1, x=20, rely=0.5, anchor='w')
 
         # footer: buttons on the left, checks on the right. It is packed before the plot, so it is always visible
         footer = Frame(window, background=bg)
@@ -272,6 +287,18 @@ class mclass:
         if DEBUG: self.chk_debug.select()
         self.chk_debug.pack(side=RIGHT)
         self.lbl_debug.pack(side=RIGHT)
+        # Y axis in % or in dB, and with %, logarithmic or linear. They only change the plot, so they can be changed at
+        # any moment
+        self.lbl_log = Label(fm, text="log", font=('Courier New', 12), background=bg)
+        self.chk_log_var = IntVar(value=Y_LOG)
+        self.chk_log = Checkbutton(fm, variable=self.chk_log_var, onvalue = 1, offvalue = 0, command=self.replot, background=bg)
+        self.chk_log.pack(side=RIGHT, padx=(0, 15))
+        self.lbl_log.pack(side=RIGHT)
+        self.lbl_perc = Label(fm, text="Y in %", font=('Courier New', 12), background=bg)
+        self.chk_perc_var = IntVar(value=Y_PERCENT)
+        self.chk_perc = Checkbutton(fm, variable=self.chk_perc_var, onvalue = 1, offvalue = 0, command=self.replot, background=bg)
+        self.chk_perc.pack(side=RIGHT)
+        self.lbl_perc.pack(side=RIGHT)
         fm.pack(side=RIGHT)
 
         # buttons
@@ -765,19 +792,46 @@ class mclass:
                 if h <= harm: values[h - 1] = db
         measured = [v for v in values if v is not None]
         bottom = BOTTOM_DB if min(measured) >= BOTTOM_DB + 5 else 10 * np.floor((min(measured) - 5) / 10)
+        percent = self.chk_perc_var.get() == 1
+        log = percent and self.chk_log_var.get() == 1
+        self.chk_log.config(state = 'normal' if percent else 'disabled') # log is only for %
+        self.lbl_log.config(foreground = 'black' if percent else 'gray')
+        if percent:
+            # the same plot in % of the fundamental
+            perc = lambda db: 100 * 10 ** (db / 20)
+            values = [perc(v) if v is not None else None for v in values]
+            if log: # the small harmonics are seen as in dB
+                bottom, top = perc(bottom), 100
+            else: # from 0 to the highest harmonic: the fundamental, at 100 %, goes out of the top
+                highest = max([v for v in values[1:] if v is not None] + [0.001])
+                top = next(s * 10 ** e for e in range(-4, 3) for s in (1, 2, 5) if s * 10 ** e >= highest * 1.15)
+                bottom = 0
+            ax.set_yscale('log' if log else 'linear')
+        else:
+            top = 0
+            ax.set_yscale('linear')
         heights = [(v - bottom) if v is not None else 0 for v in values]
         ax.bar(range(harm), heights, bottom=bottom, color='darkorange', align='center', width=.65, alpha=0.8 if r else 0)
         ax.set_facecolor('xkcd:black')
         ax.set_xlim(-0.5, harm - 0.5)
-        ax.set_ylim(bottom, 0)
+        ax.set_ylim(bottom, top)
         step = int(np.ceil(harm / 16)) # up to 16 names, so they do not overlap
         ax.set_xticks(range(0, harm, step), names[::step])
-        ax.set_yticks(range(int(bottom), 1, 10))
+        if log:
+            ticks = [10.0 ** e for e in range(int(np.floor(np.log10(bottom) + 1e-9)), 3)]
+            ax.set_yticks(ticks, ['%g' % t for t in ticks])
+            ax.yaxis.set_minor_formatter(NullFormatter())
+        elif percent:
+            ticks = np.linspace(0, top, 11)
+            ax.set_yticks(ticks, ['%g' % round(t, 6) for t in ticks])
+            if r: ax.text(0, top * 0.96, "100 %", color='black', ha='center', va='top', fontsize=11) # on the cut bar
+        else:
+            ax.set_yticks(range(int(bottom), 1, 10))
         ax.tick_params(labeltop=False, labelright=True, labelsize=12 if harm > 20 else 14)
         for i, v in enumerate(values):
             if v is None and r: # not measured: above 50 kHz, or an overflow
-                ax.text(i, bottom + 2, "n/a", color='gray', ha='center', fontsize=10)
-        ax.set_ylabel('dB under the fundamental', fontsize=18, loc='center')
+                ax.text(i, bottom * 1.3 if log else top * 0.02 if percent else bottom + 2, "n/a", color='gray', ha='center', fontsize=10)
+        ax.set_ylabel('% of the fundamental' if percent else 'dB under the fundamental', fontsize=18, loc='center')
         ax.set_xlabel('harmonics' + (" - " + self.source if self.source else ""), fontsize=18, loc='center')
         ax.grid(color='slategray', linestyle='--', linewidth=0.5, axis='y')
         self.canvas.draw_idle()
@@ -924,3 +978,11 @@ window.mainloop()
 # - Default amplitude 0.3 Vrms, low and safe. In Vrms or Vpp.
 # - EXPORT and IMPORT of the measurement on screen, to a CSV file.
 # - Help window ("?").
+
+# CHANGES - 2026-12-24 (Y in %)
+# - Check "Y in %": the Y axis in % of the fundamental instead of dB. Default in Y_PERCENT.
+# - Check "log", only with "Y in %": logarithmic or linear. In linear, from 0 to a little more than the highest
+#   harmonic, and the fundamental goes out of the top. Default in Y_LOG.
+#
+# CHANGES - 2026-12-24 (simulation)
+# - With SIM = 1, "SIMULATION" in red to the right of the title, so simulated data is not taken as real.

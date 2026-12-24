@@ -15,7 +15,8 @@ Al final, como comentario, la línea para valves_specs.csv.
 Como una misma curva queda repartida en dos líneas, loadline_plotter tiene que ordenar los puntos de
 cada curva por Va (allplotter.py con el cambio del 2026-12-21).
 Durante la medición las lecturas se guardan en
-NOMBRE_fecha_raw.csv, por si se corta; ese archivo se borra al exportar.
+NOMBRE_fecha_raw.csv, por si se corta; ese archivo se borra al exportar. Si el Keithley deja de
+responder o una lectura da overflow, se exporta lo medido hasta ahí.
 
 Conexiones:
   - Keithley 2015 en J1/J2 (DCV), por RS-232 a 19200 baud, terminador CR (igual que logger.py).
@@ -23,7 +24,10 @@ Conexiones:
   - Fluke en J9/J10 para ajustar Vg, y en J13/J14 para leer Va cuando el programa la pida.
 
 Uso:  python curve_tracer.py                          medir
-      python curve_tracer.py --extrapolar X_valves_data.csv   extrapolar después, desde lo ya medido
+      python curve_tracer.py --extrapolar X_valves_data.csv   extrapolar después, desde lo ya medido.
+                                 Genera X_extrapolado_valves_data.csv, sin tocar el original
+      python curve_tracer.py --exportar X_raw.csv     exportar desde el respaldo de una medición
+                                 que se cortó (por ejemplo, si se colgó la PC)
 Requisitos: python 3.8+, pyserial (no hace falta con SIM = 1); numpy y scipy solo para extrapolar.
 """
 
@@ -103,6 +107,7 @@ import random
 import re
 import sys
 import time
+import traceback
 
 PORT = PORT_WINDOWS if sys.platform == 'win32' else PORT_LINUX
 
@@ -350,6 +355,16 @@ def run():
                 pass
     except (Quit, KeyboardInterrupt):
         print('\nTerminado por el usuario.')
+    except KeithleyTimeout as e:
+        print('\nEl Keithley dejó de responder: %s\nSe exporta lo medido hasta ahí.' % e)
+    except ValueError as e:
+        print('\nLectura inválida: %s\nSe exporta lo medido hasta ahí.' % e)
+    except Exception as e:
+        if type(e).__module__.startswith('serial') or isinstance(e, OSError):
+            print('\nError del puerto %s: %s\nSe exporta lo medido hasta ahí.' % (PORT, e))
+        else:
+            traceback.print_exc()
+            print('\nError inesperado. Se exporta lo medido hasta ahí.')
     finally:
         raw.close()
         print('\nLlevá RV2 al máximo negativo y abrí S2.')
@@ -704,9 +719,12 @@ def extrapolate(valve, name, curves, data):
 
 
 # ---------------------------------------------------------------- exportación
-def export(valve, name, section, notes, data, base, raw_path, force_ext=False):
+def export(valve, name, section, notes, data, base, raw_path, force_ext=False, date=None, suffix=''):
+    """date: fecha de la medición (hoy si es None). suffix: se agrega al nombre del archivo"""
     if not data:
         print('No hay puntos medidos: no se genera nada.')
+        if raw_path and os.path.exists(raw_path):
+            os.remove(raw_path)     # solo tiene los encabezados
         return
     curves, warnings = build_curves(data)
     for w in warnings:
@@ -716,7 +734,7 @@ def export(valve, name, section, notes, data, base, raw_path, force_ext=False):
               % (' Las lecturas quedan en %s' % raw_path if raw_path else ''))
         return
 
-    today = datetime.date.today().isoformat()
+    today = date or datetime.date.today().isoformat()
     xmax = nice_ceiling(max(p[0] for c in curves.values() for p in c) * 1.2, 50)
     ymax = nice_ceiling(max(p[1] for c in curves.values() for p in c) * 1.25, 5)
     lines = ['# %s: válvula %s, medida con el probador de válvulas el %s, sección %s%s.'
@@ -777,7 +795,7 @@ def export(valve, name, section, notes, data, base, raw_path, force_ext=False):
 
     lines += ['', '# ==== Línea de Pmax (solo para el gráfico)', pmax_line(name, valve['pmax'], xmax, ymax)]
     specs = [specs_line(name, valve, mu, ra, xmax, ymax)]
-    data_path = base + '_valves_data.csv'
+    data_path = base + suffix + '_valves_data.csv'
     with open(data_path, 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n')
         f.write('\n# ==== Línea para valves_specs.csv (copiala sin el "# " del principio)\n')
@@ -822,7 +840,7 @@ def append_lines(path, lines):
 
 def load_curves(path):
     """Vuelve a armar una medición desde el bloque de valores medidos de un archivo generado antes"""
-    name = vtype = None
+    name = vtype = date = None
     section, notes = '?', ''
     data = []
     block = None
@@ -832,6 +850,8 @@ def load_curves(path):
             m = re.match(r'# (.+?): válvula (\S+), medida .*?, sección (\S+?)(?: \((.*)\))?\.$', line)
             if m and name is None:
                 name, vtype, section, notes = m.group(1), m.group(2), m.group(3), m.group(4) or ''
+                d = re.search(r' el (\d{4}-\d{2}-\d{2}), sección', line)
+                date = d.group(1) if d else None     # se conserva la fecha de la medición
                 continue
             if line.startswith(MARK_MEASURED):
                 block = 'medido'
@@ -851,6 +871,10 @@ def load_curves(path):
     if name is None or not data:
         print('No encuentro los valores medidos en %s.' % path)
         sys.exit(1)
+    return valve_of(vtype), name, section, notes, data, base_of(path, '_valves_data.csv'), date
+
+
+def valve_of(vtype):
     types = {t[0]: t for t in VALVES}
     if vtype not in types:
         print('La válvula %s no está en VALVES. Elegila:' % vtype)
@@ -858,13 +882,49 @@ def load_curves(path):
     else:
         keys = ('type', 'pmax', 'vamax', 'mu', 'gm', 'vg_step', 'vg_min', 'va_ref', 'ia_ref', 'cga', 'cgaea')
         valve = dict(zip(keys, types[vtype]))
-    base = path[:-len('_valves_data.csv')] if path.endswith('_valves_data.csv') else os.path.splitext(path)[0]
-    return valve, name, section, notes, data, base, None
+    return valve
+
+
+def base_of(path, end):
+    return path[:-len(end)] if path.endswith(end) else os.path.splitext(path)[0]
+
+
+def load_raw(path):
+    """Vuelve a armar una medición desde el respaldo NOMBRE_fecha_raw.csv. Si un punto se repitió
+    (lectura inestable), queda la última lectura"""
+    with open(path, encoding='utf-8') as f:
+        first = f.readline().strip()
+        info = dict(x.split('=', 1) for x in first.lstrip('# ').split(';') if '=' in x)
+        rows = list(csv.DictReader(f))
+    if 'valve' not in info or 'name' not in info:
+        print('%s no es un respaldo de curve_tracer.py.' % path)
+        sys.exit(1)
+    points = {}
+    for r in rows:
+        try:
+            va, vg, va_p, ia = num(r['va_nominal']), num(r['vg']), num(r['va_plate']), num(r['ia_mA'])
+        except (KeyError, ValueError, AttributeError):
+            continue    # línea incompleta: la medición se cortó mientras se escribía
+        points[(va, vg)] = (va, vg, va_p, ia)
+    data = list(points.values())
+    if not data:
+        print('No hay lecturas en %s.' % path)
+        sys.exit(1)
+    m = re.search(r'_(\d{4})(\d{2})(\d{2})-\d{4}_raw\.csv$', path)
+    date = '%s-%s-%s' % m.groups() if m else None
+    return (valve_of(info['valve']), info['name'], info.get('section', '?'), info.get('notes', ''), data,
+            base_of(path, '_raw.csv'), path, date)
 
 
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == '--extrapolar':
-        export(*load_curves(sys.argv[2]), force_ext=True)
+        valve, name, section, notes, data, base, date = load_curves(sys.argv[2])
+        # en un archivo nuevo: el original queda como estaba
+        export(valve, name, section, notes, data, base, None, force_ext=True, date=date, suffix='_extrapolado')
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == '--exportar':
+        valve, name, section, notes, data, base, raw_path, date = load_raw(sys.argv[2])
+        export(valve, name, section, notes, data, base, raw_path, date=date)
         return
     try:
         result = run()
@@ -881,3 +941,13 @@ def main():
 
 if __name__ == '__main__':
     main()
+
+
+# CAMBIOS - 2026-12-24
+# - Si el Keithley deja de responder, una lectura da overflow o falla el puerto durante la medición,
+#   se exporta lo medido hasta ahí. Antes el programa terminaba y los puntos quedaban solo en el _raw.csv.
+# - Nuevo: --exportar NOMBRE_fecha_raw.csv arma el archivo desde el respaldo de una medición que se
+#   cortó. De un punto repetido queda la última lectura.
+# - --extrapolar genera NOMBRE_fecha_extrapolado_valves_data.csv y no toca el original, y conserva la
+#   fecha de la medición. Antes pisaba el archivo y ponía la fecha del día.
+# - Si se termina sin medir ningún punto, se borra el _raw.csv vacío.

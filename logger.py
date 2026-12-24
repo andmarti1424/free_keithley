@@ -150,8 +150,9 @@ BUTTONS
   readings, so use EXPORT or SAVE PNG first if you need them.
 - CLEAR: deletes the readings and starts again from 0:00, without
   stopping the measurement.
-- EXPORT: saves all the readings since START or CLEAR to logger.csv,
-  replacing the previous file. Not available while measuring.
+- EXPORT: saves all the readings since START or CLEAR to a CSV file. It
+  asks for the name (logger.csv by default), and before replacing an
+  existing file. Not available while measuring.
 - IMPORT: opens a file saved with EXPORT and shows its readings, instead
   of the ones on screen, to look at them again with the buttons under
   the plot, or save them as an image. Not available while measuring.
@@ -262,10 +263,12 @@ class mclass:
         self.data = Readings()
         np.random.seed(42)
 
-        title = 'Keithley 2015 - Vdc Logger' + (' (SIMULATION)' if SIM else '')
-        window.title(title)
+        title = 'Keithley 2015 - Vdc Logger'
+        window.title(title + (' (SIMULATION)' if SIM else ''))
         self.title = Label(window, text=title, fg='#1C5AAC', font=('Courier New', 24, 'bold'))
         self.title.pack(ipady=15, expand=False, side=TOP)
+        if SIM: # so simulated data is not taken as real
+            Label(window, text="SIMULATION", fg='red', font=('Courier New', 24, 'bold'), background=window['bg']).place(in_=self.title, relx=1, x=20, rely=0.5, anchor='w')
 
         #details
         self.value = Label(window, text='', fg="red", font=('Courier New', 16, 'bold'))
@@ -863,15 +866,19 @@ class mclass:
         if not self.data.n:
             messagebox.showerror("Export error", "No data to export")
             return
+        # it asks before overwriting an existing file
+        name = filedialog.asksaveasfilename(parent=self.window, title="Export", initialfile='logger.csv',
+                                            defaultextension='.csv', filetypes=[("CSV file", "*.csv")])
+        if not name: return # cancelled
         try:
-            with open('logger.csv', 'w', newline='') as f:
+            with open(name, 'w', newline='') as f:
                 writer = csv.writer(f)
                 writer.writerow(['ms', 'value'])
                 writer.writerows(zip(self.data.ms.astype(int).tolist(), self.data.value.tolist()))
         except OSError as e:
-            messagebox.showerror("Export error", str(e))
+            messagebox.showerror("Export error", "Could not write the file. Is it open in another program?\n\n%s" % e)
         else:
-            messagebox.showinfo("Export", "Export completed - %s" % 'logger.csv')
+            messagebox.showinfo("Export", "Export completed - %s" % name)
 
     def import_csv(self):
         """Replaces the readings with the ones of a file saved with EXPORT, to see them again"""
@@ -1036,3 +1043,10 @@ if __name__ == '__main__':
 # CHANGES - 2026-12-24
 # - The text of the mouse shows the time as the time axis, in minutes and seconds with hundredths (1:23.45, and
 #   h:mm:ss.xx from 1 hour). Before it was in seconds (83.45 s).
+
+# CHANGES - 2026-12-24 (simulation)
+# - With SIM = 1, "SIMULATION" in red to the right of the title, so simulated data is not taken as real.
+#
+# CHANGES - 2026-12-24 (EXPORT)
+# - EXPORT asks for the name of the file (logger.csv by default), and before replacing an existing one. Before, it
+#   always replaced logger.csv in the current folder.
